@@ -8,7 +8,7 @@ from .symmetry_tensors import (ALL_OBSERVABLES, DEFAULT_OBSERVABLES, FERMI_SEA_O
 from .wb_bridge import WannierModel, load_wannier90, to_wannierberri
 from .responses import ResponseResult, compute_responses, kubo_streda
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     'PreparedCrystal', 'prepare_crystal', 'prepare_crystal_from_arrays',

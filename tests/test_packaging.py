@@ -51,7 +51,7 @@ EXPECTED_EXPORTS_29 = [
 
 
 def test_public_exports_exact_29_and_dataclass_fields():
-    assert sr.__version__ == "1.0.0"
+    assert sr.__version__ == "1.0.1"
     assert "__version__" not in sr.__all__
     assert len(sr.__all__) == 29
     assert list(sr.__all__) == EXPECTED_EXPORTS_29
@@ -301,7 +301,7 @@ def test_frozen_1_0_signatures_and_removed_kwargs_raise_typeerror():
             sr.kubo_streda(model, RUO2_3SHELL_JX_PARAMS, ("ahc",), nk=(2, 2, 2), **removed_kw)
 
 
-def test_wheel_build_spdx_license_version_1_0_0_and_pip_check(tmp_path):
+def test_wheel_build_spdx_license_version_1_0_1_and_pip_check(tmp_path):
     """Build wheel into tmp_path via `pip wheel --no-deps --no-build-isolation` without touching repo."""
     src_copy = tmp_path / "src_pkg"
     whl_dir = tmp_path / "wheelhouse"
@@ -365,20 +365,20 @@ def test_wheel_build_spdx_license_version_1_0_0_and_pip_check(tmp_path):
     wheels = list(whl_dir.glob("*.whl"))
     assert len(wheels) == 1
     whl_path = wheels[0]
-    assert whl_path.name == "symresp-1.0.0-py3-none-any.whl"
+    assert whl_path.name == "symresp-1.0.1-py3-none-any.whl"
 
     with zipfile.ZipFile(whl_path) as zf:
         names = set(zf.namelist())
-        assert "symresp-1.0.0.dist-info/METADATA" in names
-        assert any(n.endswith("LICENSE") and "symresp-1.0.0.dist-info" in n for n in names), names
-        meta = zf.read("symresp-1.0.0.dist-info/METADATA").decode("utf-8")
-    assert "Version: 1.0.0" in meta
+        assert "symresp-1.0.1.dist-info/METADATA" in names
+        assert any(n.endswith("LICENSE") and "symresp-1.0.1.dist-info" in n for n in names), names
+        meta = zf.read("symresp-1.0.1.dist-info/METADATA").decode("utf-8")
+    assert "Version: 1.0.1" in meta
     assert "Requires-Python: >=3.12" in meta
     assert "Requires-Dist: wannierberri==26.11" in meta
     assert "Requires-Dist: magnetictb>=0.1.0" in meta
     assert "License-Expression: MIT" in meta
 
-    # Install built 1.0.0 wheel into an ephemeral venv layered over complete runtime deps and verify `pip check`
+    # Install built 1.0.1 wheel into an ephemeral venv layered over complete runtime deps and verify `pip check`
     mac_eval_py = Path("/Users/harry/.agents/runs/2026-12-13-symresp-v1-alpha-eval/mac_eval_venv/bin/python")
     mac_eval_sp = Path("/Users/harry/.agents/runs/2026-12-13-symresp-v1-alpha-eval/mac_eval_venv/lib/python3.12/site-packages")
     if importlib.util.find_spec("fastapi") is None and mac_eval_py.is_file() and mac_eval_sp.is_dir():

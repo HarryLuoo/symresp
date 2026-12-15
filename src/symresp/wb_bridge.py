@@ -27,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
-from pymatgen.core import Element, Lattice
+from pymatgen.core import Lattice
 
 from .crystal import PreparedCrystal
 from .symmetry_tensors import _check_bool, _check_real, cartesian_ops
@@ -756,10 +756,12 @@ class WannierModel:
         k, _ = _kpoints(kpoints_frac, allow_single=False)
         if self._spin_order == "spinless":
             raise ValueError("project_eigenpairs requires a spinful WannierModel")
-        if not np.allclose(self._lattice, model.crystal.lattice, atol=1e-3, rtol=0.0):
+        if not np.allclose(self._lattice, model.crystal.lattice, atol=self._lattice_atol, rtol=0.0):
             diff = float(np.max(np.abs(self._lattice - model.crystal.lattice)))
-            raise ValueError(f"WannierModel.lattice differs from model.crystal.lattice by {diff:.3e} A > 1e-3 A; "
-                             "build both in the same Cartesian frame")
+            raise ValueError(
+                f"WannierModel.lattice differs from model.crystal.lattice by {diff:.3e} A > {self._lattice_atol:.3e} A; "
+                "build both in the same Cartesian frame"
+            )
         Nw, n = self._num_wann, model.num_wann
         if Nw != n:
             raise ValueError(
@@ -770,7 +772,13 @@ class WannierModel:
             )
 
         records, num_iter, has_win_num_iter = _projection_records(
-            self._seed_path, win_path, self._crystal, self._lattice, Nw, self._spin_order
+            self._seed_path,
+            win_path,
+            self._crystal,
+            self._lattice,
+            Nw,
+            self._spin_order,
+            lattice_atol=self._lattice_atol,
         )
         if has_win_num_iter and num_iter > 0:
             warnings.warn(
@@ -920,7 +928,9 @@ def _init_wannier_model(
                 if rho_decl <= 0.05 and rho_alt > 0.05 and rho_alt > 10.0 * rho_decl:
                     tr_verified = True
             if seed_path is not None:
-                _check_synthetic_spin_metadata(seed_path, crystal, L, n, pairs, spin_order)
+                _check_synthetic_spin_metadata(
+                    seed_path, crystal, L, n, pairs, spin_order, lattice_atol=lattice_atol
+                )
             _clear_R_mats(sys_copy, _SPIN_AUX_KEYS)
             if spin_order == "interlaced":
                 sys_copy.set_spin_interlaced()
@@ -956,6 +966,7 @@ def _init_wannier_model(
     object.__setattr__(self, "_ab_initio_spn", bool(ab_initio_spn))
     object.__setattr__(self, "_tr_verified", bool(tr_verified))
     object.__setattr__(self, "_seed_path", seed_path)
+    object.__setattr__(self, "_lattice_atol", float(lattice_atol))
 
 
 def _strip_w90_seed(path_str: str) -> str:
@@ -1146,11 +1157,13 @@ def _check_axis_vec(vec, target: tuple[float, float, float], label: str) -> None
                          f"(requires global Cartesian {list(target)})")
 
 
-def _parse_nnkp_projections(nnkp_path: Path, L_expected: np.ndarray, num_wann: int) -> list[tuple[np.ndarray, str, str]]:
+def _parse_nnkp_projections(
+    nnkp_path: Path, L_expected: np.ndarray, num_wann: int, *, lattice_atol: float = 1e-3,
+) -> list[tuple[np.ndarray, str, str]]:
     from wannierberri.w90files.nnkp import parse_nnkp
     parsed = parse_nnkp(nnkp_path.read_text(encoding="utf-8"))
     L_nnkp = np.asarray(parsed["real_lattice"], dtype=np.float64)
-    if not np.allclose(L_nnkp, L_expected, atol=1e-3, rtol=0.0):
+    if not np.allclose(L_nnkp, L_expected, atol=lattice_atol, rtol=0.0):
         raise ValueError(f"{nnkp_path.name}: real_lattice disagrees with WannierModel.lattice")
     if "spinor_projections" not in parsed:
         raise _MissingProjectionsError(
@@ -1198,6 +1211,7 @@ def _parse_win_projections(
     num_wann: int,
     *,
     crystal: PreparedCrystal | None = None,
+    lattice_atol: float = 1e-3,
 ) -> tuple[list[tuple[np.ndarray, str, str]], int]:
     blocks, params = _extract_win_blocks_and_params(win_path.read_text(encoding="utf-8"))
     if "select_projections" in blocks or "select_projections" in params:
@@ -1212,7 +1226,7 @@ def _parse_win_projections(
     L_win = _read_win_unit_cell(blocks, win_path.name)
     if L_win is None:
         L_win = L_expected
-    elif L_win.shape != (3, 3) or not np.allclose(L_win, L_expected, atol=1e-3, rtol=0.0):
+    elif L_win.shape != (3, 3) or not np.allclose(L_win, L_expected, atol=lattice_atol, rtol=0.0):
         raise ValueError(f"{win_path.name}: unit_cell_cart disagrees with WannierModel.lattice")
 
     inv_L = np.linalg.inv(L_win)
@@ -1230,8 +1244,8 @@ def _parse_win_projections(
             if len(pts) < 4:
                 raise ValueError(f"{win_path.name}: malformed {atom_block} line {line!r}")
             raw_lbl = pts[0]
-            elem = re.sub(r"\d+$", "", raw_lbl)
-            Element(elem)  # validate chemical symbol
+            m_el = re.match(r"[A-Z][a-z]?", raw_lbl)
+            elem = m_el.group(0) if m_el else re.sub(r"\d+$", "", raw_lbl)
             coords = np.array([_f90_float(x) for x in pts[1:4]], dtype=np.float64)
             fc = (coords * a_scale) @ inv_L if atom_block == "atoms_cart" else coords
             atoms_list.append((raw_lbl, elem, fc))
@@ -1261,6 +1275,8 @@ def _parse_win_projections(
                 line_spins = ("up",)
             elif sp_tok == "d":
                 line_spins = ("dn",)
+            elif sp_tok == "d,u":
+                line_spins = ("dn", "up")
             else:
                 line_spins = ("up", "dn")
 
@@ -1373,6 +1389,8 @@ def _projection_records(
     L_expected: np.ndarray,
     num_wann: int,
     spin_order: str,
+    *,
+    lattice_atol: float = 1e-3,
 ) -> tuple[list[tuple[np.ndarray, str, str]], int, bool]:
     if win_path is not None:
         if not isinstance(win_path, (str, Path)) or not str(win_path).strip():
@@ -1381,10 +1399,12 @@ def _projection_records(
         if not wp.is_file():
             raise ValueError(f"win_path {win_path!r} does not exist")
         if _is_nnkp_file(wp):
-            records = _parse_nnkp_projections(wp, L_expected, num_wann)
+            records = _parse_nnkp_projections(wp, L_expected, num_wann, lattice_atol=lattice_atol)
             num_iter, has_num_iter = 0, False
         else:
-            records, num_iter = _parse_win_projections(wp, L_expected, num_wann, crystal=crystal)
+            records, num_iter = _parse_win_projections(
+                wp, L_expected, num_wann, crystal=crystal, lattice_atol=lattice_atol
+            )
             has_num_iter = True
     else:
         if seed_path is None:
@@ -1402,9 +1422,11 @@ def _projection_records(
             num_iter = _parse_win_num_iter(win_params)
             has_num_iter = True
         if nnkp_p.is_file():
-            records = _parse_nnkp_projections(nnkp_p, L_expected, num_wann)
+            records = _parse_nnkp_projections(nnkp_p, L_expected, num_wann, lattice_atol=lattice_atol)
         elif has_win:
-            records, num_iter = _parse_win_projections(win_p, L_expected, num_wann, crystal=crystal)
+            records, num_iter = _parse_win_projections(
+                win_p, L_expected, num_wann, crystal=crystal, lattice_atol=lattice_atol
+            )
             has_num_iter = True
         else:
             raise _MissingProjectionsError(
@@ -1421,10 +1443,14 @@ def _check_synthetic_spin_metadata(
     num_wann: int,
     pairs: list[tuple[int, int]],
     spin_order: str,
+    *,
+    lattice_atol: float = 1e-3,
 ) -> None:
     """When .nnkp or .win spinful projections are present, verify synthetic spin_order pairs match (+z up, -z dn)."""
     try:
-        records, _, _ = _projection_records(seed_path, None, crystal, L, num_wann, spin_order)
+        records, _, _ = _projection_records(
+            seed_path, None, crystal, L, num_wann, spin_order, lattice_atol=lattice_atol
+        )
     except _MissingProjectionsError:
         return   # e.g. export_wannier90 minimal .win without projections block, or no .win/.nnkp
     except ValueError as err:
