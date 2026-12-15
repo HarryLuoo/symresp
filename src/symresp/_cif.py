@@ -153,7 +153,7 @@ def _read_mcif(path: Path, symprec: float, mag_symprec: float):
         if len(col) != n_sites:
             raise ValueError(f'{path.name}: _atom_site_fract_{axis} has {len(col)} entries for {n_sites} sites')
     for k, val in d.items():
-        if k.startswith('_atom_site_') and not k.startswith('_atom_site_moment') and isinstance(val, list):
+        if k.startswith('_atom_site_') and not k.startswith(('_atom_site_moment', '_atom_site_aniso')) and isinstance(val, list):
             if len(val) != n_sites:
                 raise ValueError(f'{path.name}: {k} has {len(val)} entries for {n_sites} sites')
 

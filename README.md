@@ -1,4 +1,4 @@
-# `symresp` 1.0.0
+# `symresp` 1.0.1
 
 `symresp` connects magnetic crystal symmetry (`spglib`, `MagneticTB`) and DFT `Wannier90` models (`WannierBerri 26.11`) to symmetry-checked, signed linear response tensors across 18 static observables (`compute_responses`) and 6 finite-broadening conductivities (`kubo_streda`).
 
