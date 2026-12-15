@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "symresp"
+dynamic = ["version"]
+description = "From magnetic crystal symmetry or Wannier90 models to checked, signed response tensors."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "sympy>=1.13",
+    "spglib>=2.5",
+    "pymatgen>=2025.1",
+    "numba>=0.60",
+    "fortio>=0.4",
+    "wannierberri==26.11",
+    "magnetictb>=0.1.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["symresp"]
+
+[tool.setuptools.dynamic]
+version = {attr = "symresp.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]

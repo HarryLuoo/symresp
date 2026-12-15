@@ -1,0 +1,37 @@
+#\#CIF_2.0
+# Pinned benchmark crystal 10c: 2D Qi-Wu-Zhang (QWZ) Chern insulator square lattice (BNS 123.345, P4/mm'm')
+# Lattice: a = 6.46 A, slab c = 20.0 A, FM moment along +z breaking TRS while preserving C4z and Mz.
+# Yields exact quantized AHC sigma_xy = +/-1.0 e^2/h = +/-3.874046e-5 S in both compute_responses and kubo_streda.
+data_QWZ_square_2D_FMz
+_chemical_formula_sum              'Hg'
+_parent_space_group.name_H-M_alt   'P 4/m m m'
+_parent_space_group.IT_number      123
+_space_group_magn.number_BNS       123.345
+_space_group_magn.name_BNS         "P 4/m m' m'"
+_cell_length_a                     6.460000
+_cell_length_b                     6.460000
+_cell_length_c                     20.000000
+_cell_angle_alpha                  90.000000
+_cell_angle_beta                   90.000000
+_cell_angle_gamma                  90.000000
+
+loop_
+_space_group_symop_magn_operation.id
+_space_group_symop_magn_operation.xyz
+1 x,y,z,+1
+
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+Hg1 Hg 0.000000 0.000000 0.500000 1
+
+loop_
+_atom_site_moment.label
+_atom_site_moment.crystalaxis_x
+_atom_site_moment.crystalaxis_y
+_atom_site_moment.crystalaxis_z
+Hg1 0.000000 0.000000 1.000000

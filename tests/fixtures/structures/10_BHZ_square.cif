@@ -1,0 +1,28 @@
+#\#CIF_2.0
+# Pinned benchmark crystal 10b: 2D BHZ Quantum Spin Hall square lattice (P4/mmm, SG 123 / BNS 123.340)
+# HgTe/CdTe quantum well lattice parameter a = 6.46 A (Bernevig, Hughes & Zhang, Science 314, 1757 (2006)), slab c = 20.0 A.
+# Basis: s + pz (or s + px/py) orbitals at (0,0,0.5) yielding S_z-conserving BHZ QSH insulator (shc = +/-1.0 e/(2*pi) = +/-3.874046e-5 (hbar/e) S).
+data_BHZ_square_2D
+_chemical_formula_sum              'Hg'
+_space_group_IT_number             123
+_symmetry_space_group_name_H-M     'P 4/m m m'
+_cell_length_a                     6.460000
+_cell_length_b                     6.460000
+_cell_length_c                     20.000000
+_cell_angle_alpha                  90.000000
+_cell_angle_beta                   90.000000
+_cell_angle_gamma                  90.000000
+_cell_formula_units_Z              1
+
+loop_
+_symmetry_equiv_pos_as_xyz
+x,y,z
+
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+Hg1 Hg 0.000000 0.000000 0.500000 1.0
