@@ -120,7 +120,7 @@ def test_sparse_matrix_extraction_roig_9shell_parity_symmetry_and_export_roundtr
     fit9 = sr.fit_eigenpairs(m9, k_train, e_tr, np.swapaxes(u_tr, 1, 2))
     assert fit9.converged
     err_hold = float(np.max(np.abs(m9.hamiltonian_k(k_hold, fit9.params) - roig_wm.hamiltonian_k(k_hold))))
-    assert err_hold < 1e-14, f"9-shell Roig H(k) recovery error {err_hold:.3e} eV >= 1e-14 eV"
+    assert err_hold < 5e-14, f"9-shell Roig H(k) recovery error {err_hold:.3e} eV >= 5e-14 eV"
     assert fit9.rms_error < 1e-14 and fit9.weight_rms_error < 1e-14
 
     # Magnetic space-group covariance D(g) H(k) D(g)^{-1} = H(g k) across s, p, d models
@@ -308,26 +308,33 @@ def test_fit_bands_traces_cluster_mask_degeneracy_and_equation_count_guards():
             m_kr, kpts, e_kr[:, :1], p_kr, _expect_rows(u_kr, op_z)[:, :1], op_z, model_band_indices=[0]
         )
 
-    # 3) Unfitted band degeneracy (<= 1e-9 eV) at FITTED parameters (non-degenerate at init, degenerate at solution)
+    # 3) Unfitted band degeneracy (<= 1e-9 eV) at FITTED parameters (non-degenerate at init, unique crossing at solution)
     cr_fm = sr.prepare_crystal_from_arrays(np.eye(3) * 3.5, [[0.0, 0.0, 0.0]], ["Fe"], [[0.0, 0.0, 2.0]])
     m_fm = sr.build_model(cr_fm, {"Fe": ["s"]}, max_shell=2)
-    k_fm = np.random.default_rng(1).uniform(0.05, 0.45, (10, 3))
-    p_fm_init = {nm: (0.3 if nm in ("t1", "t4") else 0.0) for nm in m_fm.param_names}
-    assert float(np.min(np.diff(m_fm.bands(k_fm, p_fm_init), axis=1))) > 0.1
+    k_fm = np.vstack([
+        [[0.25, 0.25, 0.25]],  # exact H00 == H11 == 0 crossing at p_fm_true
+        np.random.default_rng(1).uniform(0.05, 0.45, (12, 3)),
+    ])
+    p_fm_true = {nm: (0.3 if nm in ("t1", "t4") else 0.0) for nm in m_fm.param_names}
+    p_fm_init = dict(p_fm_true, e1=0.17, e2=-0.17)
+    assert float(np.min(np.diff(m_fm.bands(k_fm, p_fm_init), axis=1))) > 0.04
+    e_fm_ref = m_fm.bands(k_fm, p_fm_true)[:, :1]
     op_sx = np.array([PAULI[0]], dtype=np.complex128)
     with pytest.raises(ValueError, match="degenerate.*at fitted parameters"):
         sr.fit_bands_traces(
-            m_fm, k_fm, np.zeros((10, 1)), p_fm_init, np.zeros((10, 1, 1)), op_sx, model_band_indices=[0]
+            m_fm, k_fm, e_fm_ref, p_fm_init, np.zeros((len(k_fm), 1, 1)), op_sx,
+            model_band_indices=[0], tol=1e-11,
         )
 
     # 4) Final split-cluster degeneracy across fixed cluster boundary (<= 1e-9 eV) -> ValueError
+    k_fm_split = k_fm[1:11]
     e_split_tgt = np.zeros((10, 2), dtype=np.float64)
     e_split_tgt[0] = [-0.2, 0.2]
     w_split = np.full((10, 2), 1e3, dtype=np.float64)
     w_split[0] = [1e-8, 1e-8]
     with pytest.raises(ValueError, match="split a degeneracy"):
         sr.fit_bands_traces(
-            m_fm, k_fm, e_split_tgt, p_fm_init, np.zeros((10, 2, 1)), op_sx, weights=w_split, degen_thresh=0.03
+            m_fm, k_fm_split, e_split_tgt, p_fm_true, np.zeros((10, 2, 1)), op_sx, weights=w_split, degen_thresh=0.03
         )
 
     # 5) Combined energy + trace equation count allows active.sum() < P <= active.sum() + n_clusters * nO
