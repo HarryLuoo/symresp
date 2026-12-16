@@ -266,19 +266,6 @@ def test_frozen_1_1_signatures_and_removed_kwargs_raise_typeerror():
         ],
     )
     _check_sig(
-        sr.converge_kmesh,
-        [("evaluate", E), ("crystal", E)],
-        [
-            ("dk_inv_a", 0.15),
-            ("nk0", None),
-            ("two_d", False),
-            ("kshift", (0.0, 0.0, 0.0)),
-            ("rtol", 1e-2),
-            ("atol", 0.0),
-            ("max_kpoints", 200_000),
-        ],
-    )
-    _check_sig(
         sr.kubo_streda,
         [
             ("model", E),

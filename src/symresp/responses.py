@@ -1810,7 +1810,7 @@ def converge_kmesh(
     | `kshift` | 3 floats in [0, 1) | expected mesh shift (validated for symmetry closure up front) |
     | `rtol` | float > 0 | relative convergence tolerance per observable |
     | `atol` | float $\geq 0$ or dict | absolute convergence tolerance (scalar or per-observable mapping over `TENSOR_REGISTRY`) |
-    | `max_kpoints` | int $\geq 1$ | maximum k-point count allowed for doubled meshes |
+    | `max_kpoints` | int $\geq 1$ | maximum k-point count allowed (including the starting mesh `nk0`) |
 
     ## Returns
 
@@ -1837,6 +1837,12 @@ def converge_kmesh(
     else:
         nk = _nk(nk0, two_d)
         _mesh_closure(crystal, nk, kshift)
+    n_init = nk[0] * nk[1] * nk[2]
+    if n_init > max_kpoints:
+        raise ValueError(
+            f"starting mesh nk0={nk} has {n_init} k-points > max_kpoints={max_kpoints}; "
+            "increase max_kpoints or pass a coarser nk0 / larger dk_inv_a"
+        )
 
     history: list[ResponseResult] = []
     res_curr = _validate_eval_result(evaluate(nk), nk, two_d, kshift)

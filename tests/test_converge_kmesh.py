@@ -449,6 +449,18 @@ def test_counterfactual_max_kpoints_broadening_and_hotspot():
     kshift = (0.5, 0.5, 0.5)
 
     # 1) Tight max_kpoints allowing only 1 evaluation -> rel_change == inf, reason == "max_kpoints"
+    # Starting mesh exceeding max_kpoints raises ValueError before calling evaluate
+    called = []
+    with pytest.raises(ValueError, match="max_kpoints"):
+        sr.converge_kmesh(
+            lambda nk: called.append(nk),
+            crystal_x,
+            nk0=(6, 6, 8),
+            kshift=kshift,
+            max_kpoints=100,
+        )
+    assert called == []
+
     conv_one = sr.converge_kmesh(
         lambda nk: sr.compute_responses(
             model, RUO2_3SHELL_JX_PARAMS, ("ahc",), efermi=0.0, nk=nk, kshift=kshift, eta_ev=0.2
