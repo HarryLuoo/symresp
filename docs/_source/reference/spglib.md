@@ -38,7 +38,7 @@ mag_symprec=mag_symprec)`. For a crystal of $N$ atoms they pass:
 |---|---|---|---|---|
 | `lattice` | the lattice of the file or of the arrays | array `(3, 3)` | Å | one lattice vector per row |
 | `positions` | the fractional positions | array `(N, 3)` | lattice vectors | the position of each atom |
-| `numbers` | the atomic numbers | list of $N$ integers | | atoms with different numbers are different kinds |
+| `numbers` | the atomic numbers (or distinct positive integers per label when `check_elements=False`) | list of $N$ integers | | atoms with different numbers are different kinds |
 | `magmoms` | the Cartesian moments; zeros for a nonmagnetic file | array `(N, 3)` | $\mu_B$ | the moment of each atom |
 | `symprec` | `symprec`, $10^{-3}$ by default | number | Å | two positions closer than `symprec` count as one (spglib documentation, "Variables"); spglib's own default is $10^{-5}$ |
 | `mag_symprec` | `mag_symprec`, $10^{-2}$ by default | number | $\mu_B$ | two moments closer than `mag_symprec` count as one (spglib documentation, "get_magnetic_symmetry") |

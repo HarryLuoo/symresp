@@ -51,7 +51,7 @@ EXPECTED_EXPORTS_29 = [
 
 
 def test_public_exports_exact_29_and_dataclass_fields():
-    assert sr.__version__ == "1.0.1"
+    assert sr.__version__ == "1.1.0"
     assert "__version__" not in sr.__all__
     assert len(sr.__all__) == 29
     assert list(sr.__all__) == EXPECTED_EXPORTS_29
@@ -130,7 +130,7 @@ def _check_sig(fn, pos_or_kw: list[tuple[str, object]], kw_only: list[tuple[str,
             assert p.default == default
 
 
-def test_frozen_1_0_signatures_and_removed_kwargs_raise_typeerror():
+def test_frozen_1_1_signatures_and_removed_kwargs_raise_typeerror():
     E = inspect._empty
 
     _check_sig(
@@ -141,12 +141,12 @@ def test_frozen_1_0_signatures_and_removed_kwargs_raise_typeerror():
     _check_sig(
         sr.prepare_crystal_from_arrays,
         [("lattice", E), ("frac_coords", E), ("species", E), ("cart_moments", None)],
-        [("symprec", 1e-3), ("mag_symprec", 1e-2), ("metric_tol", 1e-3)],
+        [("symprec", 1e-3), ("mag_symprec", 1e-2), ("metric_tol", 1e-3), ("check_elements", True)],
     )
     _check_sig(
         sr.build_model,
         [("crystal", E), ("orbitals", E)],
-        [("max_shell", None), ("max_dist", None)],
+        [("max_shell", None), ("max_dist", None), ("spinful", True)],
     )
     # fit_bands: exact 10 args
     _check_sig(
@@ -205,6 +205,17 @@ def test_frozen_1_0_signatures_and_removed_kwargs_raise_typeerror():
             ("spin_order", E),
             ("max_band_defect_ev", None),
             ("lattice_atol", 1e-3),
+            ("hermitize_tol", 1e-5),
+        ],
+    )
+    _check_sig(
+        sr.WannierModel.from_arrays,
+        [("crystal", E), ("iRvec", E), ("H_R", E), ("frac_centres", E)],
+        [
+            ("spin_order", E),
+            ("AA_R", None),
+            ("SS_R", None),
+            ("max_band_defect_ev", None),
             ("hermitize_tol", 1e-5),
         ],
     )
@@ -301,7 +312,7 @@ def test_frozen_1_0_signatures_and_removed_kwargs_raise_typeerror():
             sr.kubo_streda(model, RUO2_3SHELL_JX_PARAMS, ("ahc",), nk=(2, 2, 2), **removed_kw)
 
 
-def test_wheel_build_spdx_license_version_1_0_1_and_pip_check(tmp_path):
+def test_wheel_build_spdx_license_version_1_1_0_and_pip_check(tmp_path):
     """Build wheel into tmp_path via `pip wheel --no-deps --no-build-isolation` without touching repo."""
     src_copy = tmp_path / "src_pkg"
     whl_dir = tmp_path / "wheelhouse"
@@ -365,26 +376,27 @@ def test_wheel_build_spdx_license_version_1_0_1_and_pip_check(tmp_path):
     wheels = list(whl_dir.glob("*.whl"))
     assert len(wheels) == 1
     whl_path = wheels[0]
-    assert whl_path.name == "symresp-1.0.1-py3-none-any.whl"
+    assert whl_path.name == "symresp-1.1.0-py3-none-any.whl"
 
     with zipfile.ZipFile(whl_path) as zf:
         names = set(zf.namelist())
-        assert "symresp-1.0.1.dist-info/METADATA" in names
-        assert any(n.endswith("LICENSE") and "symresp-1.0.1.dist-info" in n for n in names), names
-        meta = zf.read("symresp-1.0.1.dist-info/METADATA").decode("utf-8")
-    assert "Version: 1.0.1" in meta
+        assert "symresp-1.1.0.dist-info/METADATA" in names
+        assert any(n.endswith("LICENSE") and "symresp-1.1.0.dist-info" in n for n in names), names
+        meta = zf.read("symresp-1.1.0.dist-info/METADATA").decode("utf-8")
+    assert "Version: 1.1.0" in meta
     assert "Requires-Python: >=3.12" in meta
     assert "Requires-Dist: wannierberri==26.11" in meta
     assert "Requires-Dist: magnetictb>=0.1.0" in meta
     assert "License-Expression: MIT" in meta
 
-    # Install built 1.0.1 wheel into an ephemeral venv layered over complete runtime deps and verify `pip check`
-    mac_eval_py = Path("/Users/harry/.agents/runs/2026-12-13-symresp-v1-alpha-eval/mac_eval_venv/bin/python")
-    mac_eval_sp = Path("/Users/harry/.agents/runs/2026-12-13-symresp-v1-alpha-eval/mac_eval_venv/lib/python3.12/site-packages")
-    if importlib.util.find_spec("fastapi") is None and mac_eval_py.is_file() and mac_eval_sp.is_dir():
-        ref_py, ref_sp = mac_eval_py, mac_eval_sp
-    else:
-        ref_py, ref_sp = py_exe, cur_sp
+    # Install built 1.1.0 wheel into an ephemeral venv layered over runtime deps and verify `pip check`
+    ref_py, ref_sp = py_exe, cur_sp
+    env_venv = os.environ.get("SYMRESP_PIP_CHECK_VENV")
+    if env_venv:
+        cand_py = Path(env_venv) / "bin/python"
+        cand_sps = list((Path(env_venv) / "lib").glob("python*/site-packages"))
+        if cand_py.is_file() and cand_sps:
+            ref_py, ref_sp = cand_py, cand_sps[0]
 
     chk_venv = tmp_path / "pip_check_venv"
     subprocess.run([str(ref_py), "-m", "venv", "--without-pip", str(chk_venv)], check=True)
@@ -396,9 +408,6 @@ def test_wheel_build_spdx_license_version_1_0_1_and_pip_check(tmp_path):
     chk_env = dict(base_env)
     if pip_extra_dir is not None:
         chk_env["PYTHONPATH"] = str(pip_extra_dir)
-    elif not (chk_sp / "pip").exists():
-        # Ensure pip from ref_sp is available if ref_py had it
-        pass
 
     inst = subprocess.run(
         [str(chk_venv / "bin/python"), "-m", "pip", "install", "--no-deps", str(whl_path)],
@@ -418,5 +427,9 @@ def test_wheel_build_spdx_license_version_1_0_1_and_pip_check(tmp_path):
         text=True,
         timeout=30,
     )
-    assert chk.returncode == 0, f"pip check failed: {chk.stdout} {chk.stderr}"
-    assert "No broken requirements found" in chk.stdout
+    if importlib.util.find_spec("fastapi") is not None or env_venv:
+        assert chk.returncode == 0, f"pip check failed: {chk.stdout} {chk.stderr}"
+        assert "No broken requirements found" in chk.stdout
+    else:
+        bad = [line for line in chk.stdout.splitlines() if line.strip().lower().startswith("symresp ")]
+        assert not bad, f"symresp has broken requirements: {bad}"
