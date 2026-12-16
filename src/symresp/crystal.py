@@ -124,12 +124,17 @@ def _spglib_call(fn, *args, **kwargs):
 
 
 def _prepare_crystal_core(L, frac, species, mcart, *, symprec: float, mag_symprec: float,
-                          metric_tol: float, require_nonmagnetic: bool = False) -> PreparedCrystal:
+                          metric_tol: float, require_nonmagnetic: bool = False,
+                          validate_elements: bool = True) -> PreparedCrystal:
     L, frac, mcart = (np.asarray(a, float) for a in (L, frac, mcart))
     if np.linalg.det(L) <= 1e-12:
         raise ValueError('the lattice of the file is left-handed or degenerate')
 
-    numbers = [Element(s).Z for s in species]
+    if validate_elements:
+        numbers = [Element(s).Z for s in species]
+    else:
+        species_ids: dict[str, int] = {}
+        numbers = [species_ids.setdefault(s, len(species_ids) + 1) for s in species]
     ds = _spglib_call(spglib.get_magnetic_symmetry_dataset, (L, frac, numbers, mcart),
                       symprec=symprec, mag_symprec=mag_symprec)
     if ds is None:
@@ -262,6 +267,7 @@ def prepare_crystal_from_arrays(
     symprec: float = 1e-3,
     mag_symprec: float = 1e-2,
     metric_tol: float = 1e-3,
+    check_elements: bool = True,
 ) -> PreparedCrystal:
     r"""Find the magnetic space group of a crystal given as arrays and move it onto exact symmetry, keeping the
     Cartesian frame of `lattice`.
@@ -280,9 +286,10 @@ def prepare_crystal_from_arrays(
     |---|---|---|---|
     | `lattice` | float, (3, 3) | Å | rows are $\mathbf a_1, \mathbf a_2, \mathbf a_3$; right-handed |
     | `frac_coords` | float, (N, 3) | | fractional atom positions |
-    | `species` | sequence of N str | | element symbols |
+    | `species` | sequence of N str | | element symbols, or arbitrary non-empty site labels when `check_elements=False` |
     | `cart_moments` | float, (N, 3), or None | $\mu_B$ | Cartesian moments; None for a nonmagnetic crystal |
     | `symprec`, `mag_symprec`, `metric_tol` | float > 0 | Å, $\mu_B$, 1 | as in `prepare_crystal` |
+    | `check_elements` | bool | | when True (default), validate each `species` entry as a periodic-table element; when False, accept any non-empty stripped string (e.g. `'A'`, `'B'`, `'M1'`) for toy models |
 
     ## Returns
 
@@ -314,7 +321,12 @@ def prepare_crystal_from_arrays(
     - The same tolerances and refusals as `prepare_crystal`, without the file readers.
     - It does not check that the moments are physical; zero moments on some atoms of an orbit lower the
       symmetry like any other moment pattern.
+    - With `check_elements=False`, unique species labels are assigned deterministic positive integer IDs
+      in order of first appearance for spglib without checking the periodic table; file-based
+      `prepare_crystal` always validates element symbols strictly.
     """
+    if not isinstance(check_elements, bool):
+        raise ValueError(f'check_elements must be a Python bool, got {check_elements!r}')
     symprec = _pos_real(symprec, 'symprec')
     mag_symprec = _pos_real(mag_symprec, 'mag_symprec')
     metric_tol = _pos_real(metric_tol, 'metric_tol')
@@ -333,11 +345,16 @@ def prepare_crystal_from_arrays(
         if not isinstance(s, str):
             raise ValueError(f'species entries must be element symbol strings, got {s!r}')
         sym = s.strip()
-        try:
-            el = Element(sym)
-        except ValueError as error:
-            raise ValueError(f'unknown element symbol {s!r}') from error
-        clean_species.append(el.symbol)
+        if check_elements:
+            try:
+                el = Element(sym)
+            except ValueError as error:
+                raise ValueError(f'unknown element symbol {s!r}') from error
+            clean_species.append(el.symbol)
+        else:
+            if not sym:
+                raise ValueError(f'species entries must be non-empty strings, got {s!r}')
+            clean_species.append(sym)
     if cart_moments is None:
         mcart = np.zeros((n, 3), dtype=np.float64)
     else:
@@ -345,7 +362,8 @@ def prepare_crystal_from_arrays(
         if mcart.shape != (n, 3):
             raise ValueError(f'cart_moments must have shape ({n}, 3), got {mcart.shape}')
     return _prepare_crystal_core(L, frac, clean_species, mcart, symprec=symprec, mag_symprec=mag_symprec,
-                                 metric_tol=metric_tol, require_nonmagnetic=False)
+                                 metric_tol=metric_tol, require_nonmagnetic=False,
+                                 validate_elements=check_elements)
 
 
 # ------------------------------------------------------------------ operations

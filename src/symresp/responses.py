@@ -236,6 +236,8 @@ def _validate_model_options(model, params, names, external_terms, spin_current_t
     if isinstance(model, TBModel):
         if params is None:
             raise ValueError("params is required for TBModel")
+        if not getattr(model, "spinful", True) and (_SPIN_OBSERVABLES & name_set):
+            raise ValueError(f"spinless TBModel cannot evaluate spin observables {sorted(_SPIN_OBSERVABLES & name_set)}")
         if external_terms:
             raise ValueError("external_terms=True is not supported for TBModel (point-center internal terms only)")
         if spin_current_type != "simple":
@@ -1432,6 +1434,8 @@ def kubo_streda(model, params=None, observables=("dos", "drude", "ahc", "hall_ve
     if isinstance(model, TBModel):
         if params is None:
             raise ValueError("params is required for TBModel")
+        if not getattr(model, "spinful", True) and need_spin:
+            raise ValueError(f"spinless TBModel cannot evaluate spin observables {sorted({'shc', 'spin_drude'} & want)}")
         p = param_vector(model, params)
         if two_d:
             check_plane(model.crystal)

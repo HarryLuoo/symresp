@@ -532,7 +532,7 @@ def main():
     for f in OBJECTS:
         name = f.split('.')[1]
         links[f] = links[name] = links['sr.' + name] = page_id(f)
-        for meth, _ in inspect.getmembers(resolve(f), inspect.isfunction):
+        for meth, _ in inspect.getmembers(resolve(f), lambda obj: inspect.isfunction(obj) or inspect.ismethod(obj)):
             if not meth.startswith('_'):
                 links[f'{name}.{meth}'] = page_id(f)
     callers, callees = call_graph()

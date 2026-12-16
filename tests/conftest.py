@@ -31,10 +31,10 @@ _EXTERNAL_ROOT = (
 )
 
 
-def _external_path(rel: str, local_fallback: Path) -> Path:
+def _external_path(rel: str) -> Path:
     if _EXTERNAL_ROOT is not None:
         return _EXTERNAL_ROOT / rel
-    return local_fallback
+    return FIXTURES / "_external" / rel
 
 
 def require_external(*paths: Path, label: str = "external DFT fixture") -> None:
@@ -43,30 +43,12 @@ def require_external(*paths: Path, label: str = "external DFT fixture") -> None:
         pytest.skip(f"{label} not present (set SYMRESP_EXTERNAL_DATA to enable): {missing[0]}")
 
 
-PT_SEED = _external_path(
-    "pt/Pt",
-    Path("/Users/harry/.agents/runs/2026-12-13-symresp-v1-polish/fixtures/pt/Pt"),
-)
-TE_NPZ_DIR = _external_path(
-    "te/system",
-    Path("/Users/harry/.agents/runs/2026-12-13-symresp-v1-polish/fixtures/te/system"),
-)
-TE_WIN = _external_path(
-    "te/tellurium.win",
-    Path("/Users/harry/.agents/runs/2026-12-13-symresp-v1-polish/fixtures/te/tellurium.win"),
-)
-FE_SEED = _external_path(
-    "fe/Fe",
-    Path("/Users/harry/.agents/runs/2026-12-12-symresp-literature-blitz/data/squad2/mcloud_wberri/reference/Fe"),
-)
-MN3SN_DIR = _external_path(
-    "mn3sn",
-    Path("/Users/harry/.agents/runs/2026-12-12-symresp-literature-blitz/data/squad2/github_wb_Mn3Sn"),
-)
-TAAS_DIR = _external_path(
-    "taas",
-    Path("/Users/harry/Documents/PHD/projects/symresp_workspace/symham/resources/taas-example"),
-)
+PT_SEED = _external_path("pt/Pt")
+TE_NPZ_DIR = _external_path("te/system")
+TE_WIN = _external_path("te/tellurium.win")
+FE_SEED = _external_path("fe/Fe")
+MN3SN_DIR = _external_path("mn3sn")
+TAAS_DIR = _external_path("taas")
 
 # Physical constants for independent pure-NumPy static & Kubo oracles
 BOHR_MAGNETON = E_CH * hbar / (2.0 * electron_mass)

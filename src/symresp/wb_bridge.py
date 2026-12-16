@@ -27,13 +27,15 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
-from pymatgen.core import Lattice
+from pymatgen.core import Element, Lattice
 
 from .crystal import PreparedCrystal
 from .symmetry_tensors import _check_bool, _check_real, cartesian_ops
-from .tb import TBModel, _bloch, _eval_blocks, _is_real, _kpoints, param_vector
+from .tb import TBModel, _bloch, _eval_blocks, _is_real, _kpoints, _numeric_array, param_vector
 
 _WB_LOCK = threading.RLock()
+_ELEMENT_SYMBOLS_LOWER = frozenset(el.symbol.lower() for el in Element)
+_ELEMENT_2LETTER_LOWER = frozenset(s for s in _ELEMENT_SYMBOLS_LOWER if len(s) == 2)
 ZERO_BLOCK = 1e-12        # eV; a block at R_z != 0 above this breaks a 2D slab
 PLANE_TOL = 1e-9
 SPIN_PAIR_ATOL = 0.05     # A; max unwrapped Cartesian separation when synthesizing Pauli SS
@@ -186,25 +188,35 @@ def check_model(model):
     if (L.dtype == object or np.iscomplexobj(L) or not np.issubdtype(L.dtype, np.number) or L.shape != (3, 3)
             or not np.all(np.isfinite(L)) or abs(np.linalg.det(L.astype(float))) <= 1e-12):
         raise ValueError("crystal.lattice must be a finite real (3, 3) array with |det| > 1e-12")
+    spinful = _check_bool(getattr(model, "spinful", True), "model.spinful")
     n = model.num_wann
-    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 2 or n % 2:
-        raise ValueError(f"model.num_wann must be an even positive int, got {n!r}")
+    if spinful:
+        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 2 or n % 2:
+            raise ValueError(f"model.num_wann must be an even positive int, got {n!r}")
+    else:
+        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError(f"model.num_wann must be a positive int, got {n!r}")
     n = int(n)
     labels = model.orbital_labels
     if (isinstance(labels, (str, bytes)) or not isinstance(labels, (Sequence, np.ndarray))
             or getattr(labels, "ndim", 1) != 1 or len(labels) != n):
         raise ValueError(f"model.orbital_labels must hold {n} labels")
-    for j in range(0, n, 2):
-        up, dn = labels[j], labels[j + 1]
-        if (not isinstance(up, str) or not isinstance(dn, str) or not up.endswith("up") or not dn.endswith("dn")
-                or up[:-2] != dn[:-2]):
-            raise ValueError(f"model.orbital_labels must interlace spin pairs (stem+'up', stem+'dn'), "
-                             f"got {up!r}, {dn!r} at {j}, {j + 1}")
+    if spinful:
+        for j in range(0, n, 2):
+            up, dn = labels[j], labels[j + 1]
+            if (not isinstance(up, str) or not isinstance(dn, str) or not up.endswith("up") or not dn.endswith("dn")
+                    or up[:-2] != dn[:-2]):
+                raise ValueError(f"model.orbital_labels must interlace spin pairs (stem+'up', stem+'dn'), "
+                                 f"got {up!r}, {dn!r} at {j}, {j + 1}")
+    else:
+        for j, lbl in enumerate(labels):
+            if not isinstance(lbl, str) or not lbl.strip():
+                raise ValueError(f"model.orbital_labels[{j}] must be a non-empty string, got {lbl!r}")
     tau = np.asarray(model.frac_centres)
     if (tau.dtype == object or np.iscomplexobj(tau) or not np.issubdtype(tau.dtype, np.number)
             or tau.dtype == bool or tau.shape != (n, 3) or not np.all(np.isfinite(tau))):
         raise ValueError(f"model.frac_centres must be a finite real ({n}, 3) array")
-    if np.abs(tau[0::2] - tau[1::2]).max() > 1e-9:
+    if spinful and np.abs(tau[0::2] - tau[1::2]).max() > 1e-9:
         raise ValueError("model.frac_centres must agree within each spin pair")
     R = np.asarray(model._R)
     if R.dtype == object or np.iscomplexobj(R) or not np.issubdtype(R.dtype, np.number) or R.dtype == bool:
@@ -239,27 +251,29 @@ def check_model(model):
     return np.rint(R).astype(np.int64)
 
 
-def unwrap_slab(R, blocks, tau):
+def unwrap_slab(R, blocks, tau, *, spinful: bool = True):
     """Shift sites by whole cells along a3 so that every nonzero hopping of a single sheet has R_z = 0.
 
-    Each spin pair j gets an integer s_j with s_n - s_m = -R_z on every entry |t_mn(R)| > ZERO_BLOCK,
-    solved on each connected component of the hopping graph (its first site keeps s = 0). Then
-    tau'_m = tau_m - (0, 0, s_m) and R' = R + (0, 0, s_n - s_m), so R' + tau'_n - tau'_m = R + tau_n - tau_m.
+    Each spin pair (when `spinful=True`) or orbital (when `spinful=False`) gets an integer s_j with
+    s_n - s_m = -R_z on every entry |t_mn(R)| > ZERO_BLOCK, solved on each connected component of the
+    hopping graph (its first group keeps s = 0). Then tau'_m = tau_m - (0, 0, s_m) and
+    R' = R + (0, 0, s_n - s_m), so R' + tau'_n - tau'_m = R + tau_n - tau_m.
     Raises when no such shifts exist (hopping between periodic layers, or a site coupled to its own
     image at R_z != 0) or when any connected component, moved or not, spans 0.5 or more of a3.
     Returns (R', blocks', tau'); unchanged inputs when no site needs a shift.
     """
     n = blocks.shape[1]
-    npair = n // 2
+    stride = 2 if spinful else 1
+    ngroup = n // stride
     big = np.abs(blocks) > ZERO_BLOCK                       # (nR, n, n)
-    adj = [[] for _ in range(npair)]                        # pair -> [(other pair, s_other - s_self)]
+    adj = [[] for _ in range(ngroup)]                       # group -> [(other group, s_other - s_self)]
     for r, m, q in zip(*np.nonzero(big)):
         dz = -int(R[r, 2])
-        adj[m // 2].append((q // 2, dz))
-        adj[q // 2].append((m // 2, -dz))
-    s = np.zeros(npair, np.int64)
-    comp = np.full(npair, -1)
-    for root in range(npair):
+        adj[m // stride].append((q // stride, dz))
+        adj[q // stride].append((m // stride, -dz))
+    s = np.zeros(ngroup, np.int64)
+    comp = np.full(ngroup, -1)
+    for root in range(ngroup):
         if comp[root] >= 0:
             continue
         comp[root] = root
@@ -272,17 +286,17 @@ def unwrap_slab(R, blocks, tau):
                     stack.append(b)
                 elif s[b] != s[a] + dz:
                     raise ValueError("two_d: nonzero hoppings at R_z != 0 couple periodic layers "
-                                     f"(sites {2 * a} and {2 * b}); this is not a single 2D sheet")
-    so = np.repeat(s, 2)                                     # per orbital
+                                     f"(sites {stride * a} and {stride * b}); this is not a single 2D sheet")
+    so = np.repeat(s, stride)                               # per orbital
     tz = tau[:, 2] - so
-    for c in np.unique(comp):                                # every component, moved or not
-        z = tz[np.repeat(comp == c, 2)]
+    for c in np.unique(comp):                               # every component, moved or not
+        z = tz[np.repeat(comp == c, stride)]
         if z.max() - z.min() >= 0.5:
             raise ValueError(f"two_d: the unwrapped sheet spans {z.max() - z.min():.3f} of a3 (>= 0.5); "
                              "this is not a single 2D sheet")
     if not np.any(s != 0):
         return R, blocks, tau
-    dzs = so[None, :] - so[:, None]                          # R'_z - R_z of entry (m, n)
+    dzs = so[None, :] - so[:, None]                         # R'_z - R_z of entry (m, n)
     out = {}
     for Ri, B in zip(R, blocks):
         for d in np.unique(dzs):
@@ -306,7 +320,7 @@ def hopping_blocks(model, p, *, two_d=False, hermitize_tol=1e-10):
         raise ValueError("the hopping blocks are not finite")
     tau = np.array(model.frac_centres, float)
     if two_d:                                       # raw blocks, before Hermitian partner averaging
-        R, blocks, tau = unwrap_slab(R, blocks, tau)
+        R, blocks, tau = unwrap_slab(R, blocks, tau, spinful=bool(getattr(model, "spinful", True)))
         bad = [tuple(int(x) for x in Ri) for Ri, B in zip(R, blocks) if Ri[2] != 0 and np.abs(B).max() > ZERO_BLOCK]
         if bad:
             raise ValueError(f"two_d: hopping blocks at R_z != 0 are nonzero, e.g. R = {bad[0]}")
@@ -331,18 +345,58 @@ def point_group(wb, crystal):
     return PointGroup(ops, real_lattice=np.asarray(crystal.lattice, float))
 
 
+def _build_system_r(
+    wb,
+    lattice,
+    iRvec,
+    H_R,
+    frac_centres,
+    *,
+    spinor: bool,
+    periodic,
+    AA_R=None,
+    SS_R=None,
+    spin_interlaced: bool = False,
+):
+    """Construct a WannierBerri `System_R` from real-space arrays; call inside `wb_context`."""
+    from wannierberri.fourier.rvectors import Rvectors
+    L = np.array(lattice, dtype=np.float64, copy=True)
+    tau = np.array(frac_centres, dtype=np.float64, copy=True)
+    iR = np.array(iRvec, dtype=np.int64, copy=True)
+    H = np.array(H_R, dtype=np.complex128, copy=True)
+    system = wb.System_R(
+        force_internal_terms_only=(AA_R is None),
+        silent=True,
+        spinor=spinor,
+        periodic=periodic,
+    )
+    system.real_lattice = L
+    system.num_wann = int(H.shape[1])
+    system.set_wannier_centers(wannier_centers_red=tau)
+    system.rvec = Rvectors(lattice=L, iRvec=iR, shifts_left_red=tau)
+    system.set_R_mat("Ham", H)
+    if AA_R is not None:
+        system.set_R_mat("AA", np.array(AA_R, dtype=np.complex128, copy=True))
+    if SS_R is not None:
+        system.set_R_mat("SS", np.array(SS_R, dtype=np.complex128, copy=True))
+    if spin_interlaced:
+        system.set_spin_interlaced()
+    return system
+
+
 def build_system(wb, model, R, H, tau, two_d):
     """`System_R` from validated blocks and centres `tau`; call inside `wb_context`."""
-    from wannierberri.fourier.rvectors import Rvectors
-    L = np.array(model.crystal.lattice, dtype=float)
-    system = wb.System_R(force_internal_terms_only=True, silent=True, spinor=True,
-                         periodic=[True, True, not two_d])
-    system.real_lattice = L
-    system.num_wann = int(model.num_wann)
-    system.set_wannier_centers(wannier_centers_red=np.array(tau, float))
-    system.rvec = Rvectors(lattice=L, iRvec=R, shifts_left_red=np.array(tau, float))
-    system.set_R_mat("Ham", np.array(H, dtype=complex))
-    system.set_spin_interlaced()
+    spinful = bool(getattr(model, "spinful", True))
+    system = _build_system_r(
+        wb,
+        model.crystal.lattice,
+        R,
+        H,
+        tau,
+        spinor=spinful,
+        periodic=[True, True, not two_d],
+        spin_interlaced=spinful,
+    )
     system.check_periodic(warn=False)
     system.pointgroup = point_group(wb, model.crystal)
     return system
@@ -576,12 +630,55 @@ def _hermitian_defect(R: np.ndarray, H: np.ndarray) -> tuple[float, dict[tuple[i
     return worst, H_map
 
 
-def _check_hermitian_R(iRvec: np.ndarray, H_R: np.ndarray, hermitize_tol: float) -> None:
-    """Require max_R ||H(-R) - H(R)^dagger||_max <= hermitize_tol (missing -R treated as zero)."""
+def _check_hermitian_R(
+    iRvec: np.ndarray,
+    H_R: np.ndarray,
+    hermitize_tol: float,
+    *,
+    name: str | None = None,
+) -> None:
+    """Require max_R ||M(-R) - M(R)^dagger||_max <= hermitize_tol (missing -R treated as zero)."""
     worst, _ = _hermitian_defect(iRvec, H_R)
     if worst > hermitize_tol:
-        raise ValueError(f"system_R Ham is not Hermitian: max |H(-R) - H(R)^dagger| = {worst:.3e} "
+        if name is None:
+            raise ValueError(f"system_R Ham is not Hermitian: max |H(-R) - H(R)^dagger| = {worst:.3e} "
+                             f"> hermitize_tol = {hermitize_tol:.3e}")
+        raise ValueError(f"{name} is not Hermitian: max |M(-R) - M(R)^dagger| = {worst:.3e} "
                          f"> hermitize_tol = {hermitize_tol:.3e}")
+
+
+def _int_R_array(value, name: str = "iRvec") -> np.ndarray:
+    """Validate integer lattice vectors of shape (nR, 3) with nR >= 1 and no duplicates."""
+    if isinstance(value, np.ndarray):
+        if (value.dtype == object or value.dtype == bool or np.issubdtype(value.dtype, np.bool_)
+                or not np.issubdtype(value.dtype, np.integer)):
+            raise ValueError(f"{name} must be an integer array (no bool, float, complex, or object), got dtype {value.dtype}")
+        if value.ndim != 2 or value.shape[1] != 3 or value.shape[0] < 1:
+            raise ValueError(f"{name} must have shape (nR, 3) with nR >= 1, got {value.shape}")
+        if value.dtype == np.uint64 and np.any(value > np.iinfo(np.int64).max):
+            raise ValueError(f"{name} holds integers outside int64 range")
+        iR = np.array(value, dtype=np.int64, copy=True)
+    else:
+        try:
+            obj = np.asarray(value, dtype=object)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{name} must be a 2D integer array of shape (nR, 3)") from error
+        if obj.ndim != 2 or obj.shape[1] != 3 or obj.shape[0] < 1:
+            raise ValueError(f"{name} must have shape (nR, 3) with nR >= 1, got {obj.shape}")
+        for v in obj.ravel():
+            if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)):
+                raise ValueError(f"{name} must hold integer entries (no bool, float, complex, or object), got {v!r}")
+        try:
+            iR = np.array(obj.tolist(), dtype=np.int64)
+        except (OverflowError, ValueError) as error:
+            raise ValueError(f"{name} holds integers outside int64 range") from error
+    seen_R: set[tuple[int, int, int]] = set()
+    for row in iR:
+        key = (int(row[0]), int(row[1]), int(row[2]))
+        if key in seen_R:
+            raise ValueError(f"{name} contains duplicate R vector {key}")
+        seen_R.add(key)
+    return iR
 
 
 def _clear_R_mats(sys_obj, keys) -> None:
@@ -618,8 +715,9 @@ def _check_wannier_two_d(model: "WannierModel") -> None:
 
 
 class WannierModel:
-    r"""A fixed real-space Hamiltonian from Wannier90 or WannierBerri, checked against a crystal, with an explicit
-    spin order; the model that `compute_responses` and `kubo_streda` take with `params=None`.
+    r"""A fixed real-space Hamiltonian from Wannier90, WannierBerri, or direct NumPy arrays (`from_arrays`),
+    checked against a crystal, with an explicit spin order; the model that `compute_responses` and
+    `kubo_streda` take with `params=None`.
 
     ## Attributes
 
@@ -629,9 +727,10 @@ class WannierModel:
     | `lattice` | float, (3, 3), read-only | Å | the lattice of the Wannier model (equal to `crystal.lattice` within `lattice_atol`) |
     | `num_wann` | int | | number of Wannier functions $n$ |
     | `frac_centres` | float, (n, 3), read-only | | fractional Wannier centres $\boldsymbol\tau_m$ |
-    | `spin_order` | str | | `'interlaced'` (up, down per orbital), `'blocked'` (all up, then all down), `'spn'` (spin matrices from a `.spn` file) or `'spinless'` |
+    | `spin_order` | str | | `'interlaced'` (up, down per orbital), `'blocked'` (all up, then all down), `'spn'` (spin matrices from a `.spn` file or `SS_R`) or `'spinless'` |
     | `available_matrices` | frozenset of str | | the real-space matrices held, e.g. `{'Ham', 'SS', 'AA'}` |
     | `band_symmetry_defect` | float | eV | $\max_{\mathbf k, g} \|E(\mathbf k) - E(g\mathbf k)\|_\infty$ over five fixed generic k-points: how far the bands break the magnetic point group |
+    | `from_arrays(crystal, iRvec, H_R, frac_centres, *, spin_order, AA_R=None, SS_R=None, max_band_defect_ev=None, hermitize_tol=1e-5)` | classmethod | eV, Å | build a `WannierModel` directly from real-space arrays (auto-pads zero $\mathbf R = \mathbf 0$ when omitted); optional `AA_R` (Å, Convention I with zero diagonal at $\mathbf R = \mathbf 0$ since centres live in `frac_centres`) and `SS_R` (dimensionless Pauli $\sigma_a$, required for `spin_order='spn'` and refused otherwise) |
     | `hamiltonian_k(kpoints_frac)` | method | eV | the Convention-I Bloch Hamiltonian, complex, (n, n) for one k or (nk, n, n) |
     | `project_eigenpairs(model, kpoints_frac, *, win_path=None, max_centre_drift=0.45)` | method | eV, 1 | `(energies, aligned_vectors)` targets in `TBModel`'s orbital order and unwrapped Convention-I phase for projection-gauge (`num_iter=0`) Wannier90 models with `num_wann == model.num_wann`; raises `ValueError` if a Wannier centre drifts by `>= min(max_centre_drift, 0.5 * d_nn)` Å from its TB site |
 
@@ -649,6 +748,12 @@ class WannierModel:
     when exceeded.
     When `load_wannier90(..., format='w90')` loads a `.spn` file (and `'spn'` is not in `skip`), `WannierModel`
     preserves its ab-initio `SS` matrix automatically even when `spin_order` is `'interlaced'` or `'blocked'`.
+    `WannierModel.from_arrays` builds a `WannierModel` directly from `iRvec` `(nR, 3)`, `H_R` `(nR, n, n)`
+    (eV), and `frac_centres` `(n, 3)` without touching Wannier90 files or WannierBerri's `System_R`;
+    optional `AA_R` `(nR, n, n, 3)` uses Convention I (Å, Hermitian on every Cartesian axis, with
+    `AA_R[R=0, m, m, :] == 0` because orbital centres live in `frac_centres`), and optional `SS_R`
+    `(nR, n, n, 3)` holds dimensionless Pauli matrices $\sigma_x, \sigma_y, \sigma_z$ (Hermitian on every
+    axis, required with `spin_order='spn'` and disallowed for other `spin_order` values).
     The constructor `WannierModel(system_R, crystal, *, spin_order, max_band_defect_ev=None, lattice_atol=1e-3,
     hermitize_tol=1e-5)` wraps a `wannierberri.system.System_R` (a 0-D integer array is accepted as its
     `num_wann`), warns when `band_symmetry_defect` exceeds 1e-2 eV and raises when it exceeds
@@ -693,6 +798,120 @@ class WannierModel:
             seed_path=None,
             owned=False,
         )
+
+    @classmethod
+    def from_arrays(
+        cls,
+        crystal: PreparedCrystal,
+        iRvec,
+        H_R,
+        frac_centres,
+        *,
+        spin_order: str,
+        AA_R=None,
+        SS_R=None,
+        max_band_defect_ev: float | None = None,
+        hermitize_tol: float = 1e-5,
+    ) -> "WannierModel":
+        """Build a `WannierModel` directly from real-space arrays `(iRvec, H_R, frac_centres)` and optional
+        Convention-I `AA_R` (Å, zero diagonal at `R = (0, 0, 0)`) and dimensionless Pauli `SS_R`.
+
+        `band_symmetry_defect` checks band energies only (not `frac_centres` placement or `AA_R`/`SS_R`
+        covariance); inspect `ResponseResult.symmetry_violations` on a symmetric full mesh (or compare
+        against `symmetry="raw"`) to audit full response symmetry. Only `AA_R` and `SS_R` are accepted
+        here, so `external_terms=True` observables requiring `BB`/`CC` (`morb`, `gme_orb`, `meeo_orb`) or
+        `FF` (`quantum_metric`, `quantum_metric_sea`) still require Wannier90 files via `load_wannier90`."""
+        if not isinstance(crystal, PreparedCrystal):
+            raise ValueError("crystal must be a PreparedCrystal")
+        if not isinstance(spin_order, str) or spin_order not in SPIN_ORDERS:
+            raise ValueError(f"spin_order must be one of {SPIN_ORDERS}, got {spin_order!r}")
+        hermitize_tol = _check_real(hermitize_tol, "hermitize_tol", minimum=0.0)
+        if max_band_defect_ev is not None:
+            max_band_defect_ev = _check_real(max_band_defect_ev, "max_band_defect_ev", minimum=0.0)
+
+        iR = _int_R_array(iRvec, "iRvec")
+        nR = iR.shape[0]
+
+        H = _numeric_array(H_R, "H_R", allow_complex=True)
+        if H.ndim != 3 or H.shape[0] != nR or H.shape[1] != H.shape[2] or H.shape[1] < 1:
+            raise ValueError(f"H_R must have shape ({nR}, n, n) with n >= 1, got {H.shape}")
+        n = int(H.shape[1])
+
+        fc = _numeric_array(frac_centres, "frac_centres", allow_complex=False)
+        if fc.ndim != 2 or fc.shape != (n, 3):
+            raise ValueError(f"frac_centres must have shape ({n}, 3), got {fc.shape}")
+
+        if SS_R is not None and spin_order != "spn":
+            raise ValueError(f"SS_R is only allowed with spin_order='spn', got spin_order={spin_order!r}")
+        if spin_order == "spn" and SS_R is None:
+            raise ValueError("spin_order='spn' requires SS_R")
+
+        AA = None
+        if AA_R is not None:
+            AA = _numeric_array(AA_R, "AA_R", allow_complex=True)
+            if AA.ndim != 4 or AA.shape != (nR, n, n, 3):
+                raise ValueError(f"AA_R must have shape ({nR}, {n}, {n}, 3), got {AA.shape}")
+            for a in range(3):
+                _check_hermitian_R(iR, AA[..., a], hermitize_tol, name=f"AA_R (axis {a})")
+
+        SS = None
+        if SS_R is not None:
+            SS = _numeric_array(SS_R, "SS_R", allow_complex=True)
+            if SS.ndim != 4 or SS.shape != (nR, n, n, 3):
+                raise ValueError(f"SS_R must have shape ({nR}, {n}, {n}, 3), got {SS.shape}")
+            for a in range(3):
+                _check_hermitian_R(iR, SS[..., a], hermitize_tol, name=f"SS_R (axis {a})")
+
+        r0_idx = np.flatnonzero((iR[:, 0] == 0) & (iR[:, 1] == 0) & (iR[:, 2] == 0))
+        if len(r0_idx) == 0:
+            iR = np.vstack((iR, np.zeros((1, 3), dtype=np.int64)))
+            H = np.concatenate((H, np.zeros((1, n, n), dtype=np.complex128)), axis=0)
+            if AA is not None:
+                AA = np.concatenate((AA, np.zeros((1, n, n, 3), dtype=np.complex128)), axis=0)
+            if SS is not None:
+                SS = np.concatenate((SS, np.zeros((1, n, n, 3), dtype=np.complex128)), axis=0)
+            r0 = len(iR) - 1
+        else:
+            r0 = int(r0_idx[0])
+
+        if AA is not None:
+            diag_aa = np.diagonal(AA[r0], axis1=0, axis2=1)
+            worst_diag = float(np.max(np.abs(diag_aa)))
+            if worst_diag > hermitize_tol:
+                raise ValueError(
+                    f"AA_R[R=0] has nonzero diagonal entries (max |AA_R[0, m, m, :]| = {worst_diag:.3e} A "
+                    f"> hermitize_tol = {hermitize_tol:.3e}); WannierModel uses Convention I where orbital "
+                    "centres live in frac_centres, so AA_R[R=0, m, m, :] must be zero to avoid double-counting"
+                )
+
+        obj = cls.__new__(cls)
+        with wb_context() as wb:
+            system = _build_system_r(
+                wb,
+                crystal.lattice,
+                iR,
+                H,
+                fc,
+                spinor=(spin_order != "spinless"),
+                periodic=[True, True, True],
+                AA_R=AA,
+                SS_R=SS,
+                spin_interlaced=False,
+            )
+            _init_wannier_model(
+                obj,
+                system,
+                crystal,
+                spin_order=spin_order,
+                max_band_defect_ev=max_band_defect_ev,
+                lattice_atol=1e-3,
+                hermitize_tol=hermitize_tol,
+                spn_from_w90=False,
+                seed_path=None,
+                owned=True,
+                _wb=wb,
+            )
+        return obj
 
     def __setattr__(self, name, value):
         raise AttributeError("WannierModel is immutable")
@@ -752,6 +971,8 @@ class WannierModel:
         atom) and raises `ValueError` if any projection or Wannier centre meets or exceeds that limit."""
         if not isinstance(model, TBModel):
             raise ValueError("model must be a TBModel")
+        if not model.spinful:
+            raise ValueError("project_eigenpairs requires a spinful TBModel")
         max_centre_drift = _check_real(max_centre_drift, "max_centre_drift", positive=True)
         k, _ = _kpoints(kpoints_frac, allow_single=False)
         if self._spin_order == "spinless":
@@ -829,6 +1050,7 @@ def _init_wannier_model(
     spn_from_w90: bool,
     seed_path: str | None,
     owned: bool = False,
+    _wb=None,
 ) -> None:
     if not isinstance(crystal, PreparedCrystal):
         raise ValueError("crystal must be a PreparedCrystal")
@@ -839,7 +1061,8 @@ def _init_wannier_model(
     if max_band_defect_ev is not None:
         max_band_defect_ev = _check_real(max_band_defect_ev, "max_band_defect_ev", minimum=0.0)
 
-    with wb_context() as wb:
+    cm = contextlib.nullcontext(_wb) if _wb is not None else wb_context()
+    with cm as wb:
         if not isinstance(system_R, wb.system.System_R):
             raise ValueError(f"system_R must be a wannierberri.system.System_R, got {type(system_R).__name__}")
         if not system_R.has_R_mat("Ham"):
@@ -1205,6 +1428,38 @@ def _parse_win_num_iter(params: dict[str, str]) -> int:
         raise ValueError(f"invalid num_iter={params['num_iter']!r} in .win") from error
 
 
+def _resolve_win_site_spec(
+    site_spec: str,
+    atoms_list: list[tuple[str, np.ndarray]],
+    win_name: str,
+) -> list[np.ndarray]:
+    """Resolve a `.win` projection species/label token against atom `(raw_lbl, frac_coord)` entries."""
+    if not atoms_list:
+        raise ValueError(f"{win_name}: species projection {site_spec!r} requires atoms_frac or atoms_cart")
+    spec_l = site_spec.lower()
+    exact = [fc for rlbl, fc in atoms_list if rlbl.lower() == spec_l]
+    if exact:
+        return exact
+    if re.search(r"\d", site_spec):
+        raise ValueError(f"{win_name}: numbered projection site {site_spec!r} matches no atom label")
+    heads = [((re.split(r"[^A-Za-z]", rlbl, maxsplit=1)[0] or rlbl).lower(), fc) for rlbl, fc in atoms_list]
+    if spec_l in _ELEMENT_SYMBOLS_LOWER:
+        # 1-letter element tokens skip heads whose first 2 letters form a valid 2-letter element
+        # (so `F` never steals `FE1`/`FeA`, and `C` never steals `CO_UP` or `CA`; use exact labels or `C1`/`C_A`).
+        by_prefix = [
+            fc for head_l, fc in heads
+            if head_l.startswith(spec_l)
+            and not (len(spec_l) == 1 and len(head_l) >= 2 and head_l[:2] in _ELEMENT_2LETTER_LOWER)
+        ]
+        if by_prefix:
+            return by_prefix
+        raise ValueError(f"{win_name}: projection site {site_spec!r} matches no atom")
+    by_head = [fc for head_l, fc in heads if head_l == spec_l]
+    if by_head:
+        return by_head
+    raise ValueError(f"{win_name}: projection site {site_spec!r} matches no atom")
+
+
 def _parse_win_projections(
     win_path: Path,
     L_expected: np.ndarray,
@@ -1230,7 +1485,7 @@ def _parse_win_projections(
         raise ValueError(f"{win_path.name}: unit_cell_cart disagrees with WannierModel.lattice")
 
     inv_L = np.linalg.inv(L_win)
-    atoms_list: list[tuple[str, str, np.ndarray]] = []
+    atoms_list: list[tuple[str, np.ndarray]] = []
     if "atoms_frac" in blocks and "atoms_cart" in blocks:
         raise ValueError(f"{win_path.name}: contains both atoms_frac and atoms_cart")
     atom_block = "atoms_frac" if "atoms_frac" in blocks else ("atoms_cart" if "atoms_cart" in blocks else None)
@@ -1244,14 +1499,12 @@ def _parse_win_projections(
             if len(pts) < 4:
                 raise ValueError(f"{win_path.name}: malformed {atom_block} line {line!r}")
             raw_lbl = pts[0]
-            m_el = re.match(r"[A-Z][a-z]?", raw_lbl)
-            elem = m_el.group(0) if m_el else re.sub(r"\d+$", "", raw_lbl)
             coords = np.array([_f90_float(x) for x in pts[1:4]], dtype=np.float64)
             fc = (coords * a_scale) @ inv_L if atom_block == "atoms_cart" else coords
-            atoms_list.append((raw_lbl, elem, fc))
+            atoms_list.append((raw_lbl, fc))
     elif crystal is not None:
         c_frac = np.asarray(crystal.cart_positions, dtype=np.float64) @ inv_L
-        atoms_list = [(sp, sp, fc) for sp, fc in zip(crystal.species, c_frac)]
+        atoms_list = [(sp, fc) for sp, fc in zip(crystal.species, c_frac)]
 
     if "projections" not in blocks or not blocks["projections"]:
         raise _MissingProjectionsError(f"{win_path.name}: missing or empty projections block")
@@ -1318,18 +1571,7 @@ def _parse_win_projections(
                 raise ValueError(f"{win_path.name}: invalid Cartesian projection centre {site_spec!r}")
             line_sites = [(np.array(coords, dtype=np.float64) * proj_scale) @ inv_L]
         else:
-            if not atoms_list:
-                raise ValueError(f"{win_path.name}: species projection {site_spec!r} requires atoms_frac or atoms_cart")
-            exact = [fc for rlbl, _, fc in atoms_list if rlbl.lower() == site_spec.lower()]
-            if exact:
-                line_sites = exact
-            elif not re.search(r"\d", site_spec):
-                by_elem = [fc for _, el, fc in atoms_list if el.lower() == site_spec.lower()]
-                if not by_elem:
-                    raise ValueError(f"{win_path.name}: projection site {site_spec!r} matches no atom")
-                line_sites = by_elem
-            else:
-                raise ValueError(f"{win_path.name}: numbered projection site {site_spec!r} matches no atom label")
+            line_sites = _resolve_win_site_spec(site_spec, atoms_list, win_path.name)
 
         # Resolve angular momentum tokens on this line, sorted by (l, mr) per Wannier90 v3.1
         orb_tuples: list[tuple[int, int, str]] = []

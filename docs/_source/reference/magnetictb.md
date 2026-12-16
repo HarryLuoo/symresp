@@ -45,7 +45,7 @@ largest shell within `max_dist`; onsite is shell 1, so `max_dist=0.0` is onsite-
 | `lattice` | the three lattice vectors, as exact numbers | `PreparedCrystal.mtb_lattice`: fractions, or fractions times $\sqrt3$ |
 | `wyckoffposition` | one atom of each orbit that carries an orbital, with its moment | `PreparedCrystal.wyckoff_seeds`, exact fractions |
 | `symminformation` | the operations of the magnetic space group up to lattice translations: name, rotation, translation, time-reversal flag (p. 5) | `PreparedCrystal.mtb_ops`, in the axes of the lattice vectors (manual, p. 4) |
-| `basis_functions` | the orbitals on each orbit (p. 6, Table 1) | the argument `orbitals` of `build_model`; each orbital gets a spin-up and a spin-down copy |
+| `basis_functions` | the orbitals on each orbit (p. 6, Table 1) | the argument `orbitals` of `build_model`; when `spinful=True` (default), each orbital gets a spin-up and a spin-down copy (set `spinful=False` for spinless models) |
 | `generate_symmetry_group` | whether MagneticTB completes the group itself | `False`: the operations are already a group |
 | `initial_bond_shells` | the number of neighbour distances that MagneticTB prepares, counting the distance zero as shell 1 (manual, p. 6) | `max_shell` (default 3), or the shell count resolved from `max_dist` in Å (`max_dist=0.0` gives shell 1, onsite-only) |
 | `shell` in `hamiltonian(shell)` | the neighbour distance: 1 for the on-site energies (0 Å), 2 for the nearest neighbours, and so on (p. 6) | 1 to `TBModel.max_shell` |
@@ -93,7 +93,7 @@ $$\begin{bmatrix} e_1+2r_1(\cos(k_x+k_y)+\cos k_x+\cos k_y) & t_1e^{i\left(-\fra
 
 ## Check
 
-The same graphene from a structure file, through `build_model`, which adds spin to every orbital:
+The same graphene from a structure file, through `build_model` (which defaults to `spinful=True` and adds spin to every orbital; pass `spinful=False` for Zhang et al.'s spinless three-parameter model):
 
 ```python
 a_cc = 2.46
@@ -126,7 +126,7 @@ print("bands at K with r2 = 0.01 eV:", gr.bands([1 / 3, 1 / 3, 0], only_r2).roun
   verifies only the terms present in the model; it cannot detect an allowed term omitted by a small
   `max_shell` or orbital basis (ours).
 - The Python package holds the model as exact symbols, and its time and memory grow fast with the number
-  of orbitals and shells, where each spin copy counts as one orbital. With 3 distances, 4 orbitals take
+  of orbitals and shells, where each spin copy counts as one orbital when `spinful=True`. With 3 distances, 4 orbitals take
   0.1 s and 16 orbitals about 10 s and 1.8 GB; 32 orbitals take 43 s and 8 GB with 2 distances (ours;
   `notes/symmetry-to-response.html`, Section 4).
 - `build_model` passes orbitals by name, so symresp reaches the $s$, $p$ and $d$ orbitals of Table 1 and

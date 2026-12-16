@@ -43,20 +43,22 @@ SPINS = (('up', (1, 0)), ('dn', (0, 1)))
 
 @dataclass(frozen=True)
 class TBModel:
-    r"""A symmetric spinful tight-binding model: hopping amplitudes linear in the parameters that the magnetic
-    space group leaves free, with Bloch Hamiltonians in Convention I.
+    r"""A symmetric tight-binding model (spinful by default, or spinless with `spinful=False`): hopping
+    amplitudes linear in the parameters that the magnetic space group leaves free, with Bloch Hamiltonians
+    in Convention I.
 
     ## Attributes
 
     | name | type and shape | unit | meaning |
     |---|---|---|---|
     | `crystal` | `PreparedCrystal` | | the crystal whose group the model obeys |
-    | `num_wann` | int | | number of states $n$: each orbital with a spin-up and a spin-down copy |
+    | `num_wann` | int | | number of states $n$ (for `spinful=True`, each orbital carries a spin-up and a spin-down copy; for `spinful=False`, one scalar state per orbital) |
     | `max_shell` | int | | the model holds the hoppings of the 1st to `max_shell`-th neighbours |
-    | `orbital_labels` | tuple of n str | | state labels, orbital name plus `up` or `dn`, spin copies interlaced |
+    | `orbital_labels` | tuple of n str | | state labels: orbital name plus `up` or `dn` (spin copies interlaced) when `spinful=True`, or bare orbital names when `spinful=False` |
     | `frac_centres` | float, (n, 3) | | fractional position $\boldsymbol\tau_m$ of each state's atom |
     | `cart_centres` | float, (n, 3) | Å | the same positions in Cartesian coordinates |
     | `param_names` | tuple of P str | | the free parameters, in the order MagneticTB gives them |
+    | `spinful` | bool | | True for a two-component spinor basis (default); False for a spinless scalar orbital basis |
     | `hamiltonian_k(kpoints_frac, params)` | method | eV | $H(\mathbf k; p)$, complex, (n, n) for one k or (nk, n, n) |
     | `bands(kpoints_frac, params)` | method | eV | sorted eigenvalues of $H(\mathbf k; p)$, (n,) or (nk, n) |
 
@@ -94,6 +96,7 @@ class TBModel:
     _hamiltonian: object            # MagneticTB Hamiltonian, shells 1..max_shell
     _R: np.ndarray                  # (nR, 3) integer lattice vectors (float64, read-only)
     _coo: tuple                     # (r, p, m, q, v): sparse COO hopping entries (int32 x4, complex128, read-only)
+    spinful: bool = True
 
     def hamiltonian_k(self, kpoints_frac, params):
         """Convention-I Bloch Hamiltonian H(k; p), complex128 (n, n) for k of shape (3,) or (nk, n, n)."""
@@ -181,19 +184,22 @@ class FitResult:
 
 
 # ------------------------------------------------------------------ build_model
-def build_model(crystal, orbitals, *, max_shell=None, max_dist=None) -> TBModel:
-    r"""Build the symmetric spinful tight-binding model of a crystal for the given orbitals, out to the
-    `max_shell`-th neighbour shell or a physical cutoff distance `max_dist`, with MagneticTB.
+def build_model(crystal, orbitals, *, max_shell=None, max_dist=None, spinful: bool = True) -> TBModel:
+    r"""Build the symmetric tight-binding model of a crystal for the given orbitals (spinful by default, or
+    spinless with `spinful=False`), out to the `max_shell`-th neighbour shell or a physical cutoff distance
+    `max_dist`, with MagneticTB.
 
     ## Physics
 
     MagneticTB (Zhang et al. 2022) writes the most general Hamiltonian that the magnetic space group
     allows: for each operation $g$, $D(g)\,H(\mathbf k)\,D(g)^{-1} = H(g\mathbf k)$, with complex conjugation
-    for an operation combined with time reversal, where $D(g)$ acts on the orbitals and on spin. Each
-    orbital carries a spin-up and a spin-down copy, so spin-orbit coupling enters through hoppings the
-    group allows. The hopping amplitudes are linear in the free parameters $p_j$,
-    $t_{mn}(\mathbf R; p) = \sum_j p_j\, t^{(j)}_{mn}(\mathbf R)$; `build_model` keeps these blocks as
-    numbers on integer lattice vectors $\mathbf R$ and evaluates $H(\mathbf k)$ in Convention I (see `TBModel`).
+    for an operation combined with time reversal, where $D(g)$ acts on the orbitals (and on spin when
+    `spinful=True`). With `spinful=True` (default), each orbital carries a spin-up and a spin-down copy, so
+    spin-orbit coupling enters through hoppings the group allows; with `spinful=False`, each orbital is a
+    single-component scalar basis function (no spin index). The hopping amplitudes are linear in the free
+    parameters $p_j$, $t_{mn}(\mathbf R; p) = \sum_j p_j\, t^{(j)}_{mn}(\mathbf R)$; `build_model` keeps
+    these blocks as numbers on integer lattice vectors $\mathbf R$ and evaluates $H(\mathbf k)$ in
+    Convention I (see `TBModel`).
     Note that MagneticTB counts the zero-distance onsite block as shell `1`; `max_dist` selects every shell whose
     Cartesian bond length is at most `max_dist` (so `max_dist=0.0` gives the onsite-only `max_shell=1` model).
     The real orbitals are $s$, $p_x, p_y, p_z$ and $d_{z^2}, d_{x^2-y^2}, d_{xy}, d_{yz}, d_{xz}$ in the
@@ -207,11 +213,12 @@ def build_model(crystal, orbitals, *, max_shell=None, max_dist=None) -> TBModel:
     | `orbitals` | dict or sequence | by element, e.g. `{"Ru": ["dxy"]}`, or one entry per orbit in the order of `crystal.orbit_species`; tokens are orbital names or the shells `'s'`, `'p'`, `'d'` |
     | `max_shell` | int $\geq 1$ or None | keep shells `1..max_shell` (shell `1` is onsite; defaults to `3` when both `max_shell` and `max_dist` are None) |
     | `max_dist` | float $\geq 0$ or None | physical distance cutoff in Å, mutually exclusive with `max_shell`; resolved to `TBModel.max_shell` via MagneticTB's exact bond shells |
+    | `spinful` | bool | True (default) for a two-component spinor basis with interlaced `'up'`/`'dn'` copies; False for a spinless scalar orbital basis |
 
     ## Returns
 
     `TBModel`. States are ordered by orbit, atom and orbital, with the spin-up and spin-down copies of
-    each orbital interlaced.
+    each orbital interlaced when `spinful=True` (or one scalar state per orbital when `spinful=False`).
 
     ## Example
 
@@ -237,7 +244,8 @@ def build_model(crystal, orbitals, *, max_shell=None, max_dist=None) -> TBModel:
 
     ## Limits
 
-    - Real orbitals up to $d$ only; no $f$ orbitals and no spinless model.
+    - Real orbitals up to $d$ only; no $f$ orbitals. Spinless models (`spinful=False`) cannot evaluate spin
+      observables or `WannierModel.project_eigenpairs`.
     - It refuses a crystal whose frame is rotated away from the crystal axes (`mtb_lattice` None).
     - The number of parameters grows quickly with `max_shell` or `max_dist`; hopping entries are stored
       sparsely in `TBModel._coo`, while evaluating real-space blocks (`to_wannierberri`, `export_wannier90`,
@@ -247,6 +255,8 @@ def build_model(crystal, orbitals, *, max_shell=None, max_dist=None) -> TBModel:
     """
     if not isinstance(crystal, PreparedCrystal):
         raise ValueError('crystal must be a PreparedCrystal')
+    if not isinstance(spinful, bool):
+        raise ValueError(f'spinful must be a Python bool, got {spinful!r}')
     if crystal.mtb_lattice is None:
         raise ValueError('build_model requires a crystal aligned with standard crystallographic axes '
                          '(crystal.mtb_lattice is None for SO(3)-rotated frames)')
@@ -270,13 +280,19 @@ def build_model(crystal, orbitals, *, max_shell=None, max_dist=None) -> TBModel:
 
     bases = []
     for i in active:
-        functions, labels = [], []
-        for name in per_orbit[i]:
-            for spin, (u, d) in SPINS:
-                f = POLYNOMIALS[name]
-                functions.append((f if u else 0, f if d else 0))
-                labels.append(name + spin)
-        bases.append(ExplicitPolynomialBasis(functions, labels))
+        if spinful:
+            functions, labels = [], []
+            for name in per_orbit[i]:
+                for spin, (u, d) in SPINS:
+                    f = POLYNOMIALS[name]
+                    functions.append((f if u else 0, f if d else 0))
+                    labels.append(name + spin)
+            bases.append(ExplicitPolynomialBasis(functions, labels))
+        else:
+            bases.append(ExplicitPolynomialBasis(
+                [POLYNOMIALS[name] for name in per_orbit[i]],
+                list(per_orbit[i]),
+            ))
 
     wyckoff = tuple(crystal.wyckoff_seeds[i] for i in active)
     if d_cut is not None:
@@ -316,7 +332,7 @@ def build_model(crystal, orbitals, *, max_shell=None, max_dist=None) -> TBModel:
     if order != sorted(order) or any(h.shape != (n, n) for h in hs):
         raise RuntimeError('MagneticTB returned rows out of orbit/site/orbital order')
     tau = [tuple(_exact(v) % 1 for v in r.fractional_position) for r in rows]
-    _check_centres(crystal, active, tau)
+    _check_centres(crystal, active, tau, spinful=spinful)
     frac = np.array([[float(v) for v in t] for t in tau])
 
     names_list = []
@@ -398,7 +414,8 @@ def build_model(crystal, orbitals, *, max_shell=None, max_dist=None) -> TBModel:
                    orbital_labels=tuple(r.basis_function for r in rows),
                    frac_centres=frac, cart_centres=cart, param_names=names,
                    _hamiltonian=ham_obj, _R=R_arr,
-                   _coo=(r_arr, p_arr, m_arr, q_arr, v_arr))
+                   _coo=(r_arr, p_arr, m_arr, q_arr, v_arr),
+                   spinful=spinful)
 
 
 def _quad_float(value) -> float:
@@ -484,9 +501,9 @@ def _orbitals_per_orbit(crystal, orbitals):
     return result
 
 
-def _check_centres(crystal, active, tau):
+def _check_centres(crystal, active, tau, *, spinful: bool = True):
     """The distinct centres must be the atoms of the active orbits, exactly, modulo the lattice."""
-    if tau[0::2] != tau[1::2]:
+    if spinful and tau[0::2] != tau[1::2]:
         raise RuntimeError('MagneticTB split a spin pair over two centres')
     if set(tau) != _active_orbit_atoms(crystal, active):
         raise RuntimeError('the orbital centres of MagneticTB are not the atoms of the active orbits')

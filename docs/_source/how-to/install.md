@@ -49,7 +49,7 @@ dependencies declared in `pyproject.toml`, including spglib, pymatgen, and pinne
 ```
 
 - The command prints the symresp version and number of public names followed by the versions of MagneticTB,
-  spglib, and WannierBerri. On the machine that built this page it prints `1.0.0 29 0.1.0 2.7.0 26.11`,
+  spglib, and WannierBerri. On the machine that built this page it prints `1.1.0 29 0.1.0 2.7.0 26.11`,
   alongside Python 3.12, NumPy 2.5.5, SciPy 1.18.1, SymPy 1.14.0, and pymatgen 2026.10.24 (ours).
 
 To run the whole chain once, follow [RuO₂: from a MAGNDATA file to an anomalous Hall conductivity](#tutorial-ruo2).
