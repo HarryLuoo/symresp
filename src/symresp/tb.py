@@ -245,7 +245,7 @@ def build_model(crystal, orbitals, *, max_shell=None, max_dist=None, spinful: bo
     ## Limits
 
     - Real orbitals up to $d$ only; no $f$ orbitals. Spinless models (`spinful=False`) cannot evaluate spin
-      observables or `WannierModel.project_eigenpairs`.
+      observables.
     - It refuses a crystal whose frame is rotated away from the crystal axes (`mtb_lattice` None).
     - The number of parameters grows quickly with `max_shell` or `max_dist`; hopping entries are stored
       sparsely in `TBModel._coo`, while evaluating real-space blocks (`to_wannierberri`, `export_wannier90`,

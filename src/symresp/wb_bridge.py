@@ -573,13 +573,13 @@ def _check_onsite_symmetry(
         return
     r_int = np.rint(R_shift).astype(np.int64)
 
-    def _fit_resid(p_idx: list[int]) -> float:
+    def _fit_resid(p_idx: list[int], r_shift_int: np.ndarray) -> float:
         sub = np.zeros(len(idx_m), dtype=np.complex128)
         for k_i, (m, q) in enumerate(zip(idx_m, idx_q)):
             dr = (
-                int(r_int[m, 0] - r_int[q, 0]),
-                int(r_int[m, 1] - r_int[q, 1]),
-                int(r_int[m, 2] - r_int[q, 2]),
+                int(r_shift_int[m, 0] - r_shift_int[q, 0]),
+                int(r_shift_int[m, 1] - r_shift_int[q, 1]),
+                int(r_shift_int[m, 2] - r_shift_int[q, 2]),
             )
             r_idx = r_map.get(dr)
             if r_idx is not None:
@@ -593,7 +593,7 @@ def _check_onsite_symmetry(
         coef, *_ = np.linalg.lstsq(A, y, rcond=None)
         return float(np.linalg.norm(A @ coef - y) / yn)
 
-    resid_decl = _fit_resid(perm)
+    resid_decl = _fit_resid(perm, r_int)
     if not model.spinful:
         if resid_decl > 0.1:
             warnings.warn(
@@ -610,8 +610,20 @@ def _check_onsite_symmetry(
     else:
         alt_map = [w // 2 if w % 2 == 0 else (w // 2) + M for w in range(n)]
     perm_alt = [alt_map[w] for w in perm]
+    lat = Lattice(wm._lattice)
+    r_search = max(1.0, float(np.max(np.linalg.norm(wm._lattice, axis=1))))
+    r_alt = np.array(
+        [
+            _shortest_periodic_image(
+                wm._frac_centres[perm_alt[m]] - model.frac_centres[m], lat, wm._lattice, r_search
+            )[1]
+            for m in range(n)
+        ],
+        dtype=np.float64,
+    )
+    r_alt_int = np.rint(r_alt).astype(np.int64)
 
-    resid_alt = _fit_resid(perm_alt)
+    resid_alt = _fit_resid(perm_alt, r_alt_int)
     if resid_decl > 1e-2 and resid_decl > 10.0 * resid_alt:
         alt_name = "interlaced" if wm._spin_order == "blocked" else "blocked"
         raise ValueError(
@@ -1423,9 +1435,19 @@ def _parse_nnkp_projections(
     L_nnkp = np.asarray(parsed["real_lattice"], dtype=np.float64)
     if not np.allclose(L_nnkp, L_expected, atol=lattice_atol, rtol=0.0):
         raise ValueError(f"{nnkp_path.name}: real_lattice disagrees with WannierModel.lattice")
+    if "projections" in parsed and "spinor_projections" in parsed:
+        raise ValueError(
+            f"{nnkp_path.name}: contains both projections and spinor_projections blocks"
+        )
     block_key = "spinor_projections" if spinful else "projections"
+    other_key = "projections" if spinful else "spinor_projections"
     if block_key not in parsed:
         kind = "spinful" if spinful else "spinless"
+        if other_key in parsed:
+            raise ValueError(
+                f"{nnkp_path.name}: contains {other_key} (not {block_key}); "
+                f"conflicts with Wannier90 projection metadata for {kind} model"
+            )
         raise _MissingProjectionsError(
             f"{nnkp_path.name}: missing {block_key} block required for {kind} TBModel alignment"
         )
@@ -1500,6 +1522,32 @@ def _resolve_win_site_spec(
     raise ValueError(f"{win_name}: projection site {site_spec!r} matches no atom")
 
 
+def _check_win_params_spin_and_count(
+    params: dict[str, str],
+    spinful: bool,
+    num_wann: int,
+    win_name: str,
+) -> None:
+    if "spinors" in params:
+        sv = params["spinors"].strip().lower().strip(".")
+        if sv in ("f", "false", "0", "no"):
+            if spinful:
+                raise ValueError(f"{win_name}: spinors=false cannot align onto a spinful TBModel")
+        elif sv in ("t", "true", "1", "yes"):
+            if not spinful:
+                raise ValueError(f"{win_name}: spinors=true cannot align onto a spinless TBModel")
+        else:
+            raise ValueError(f"{win_name}: unrecognized spinors={params['spinors']!r}")
+    if "num_wann" in params:
+        tok = params["num_wann"].split()[0]
+        try:
+            n_win = int(tok)
+        except ValueError as error:
+            raise ValueError(f"{win_name}: invalid num_wann={params['num_wann']!r}") from error
+        if n_win != num_wann:
+            raise ValueError(f"{win_name}: num_wann={n_win} != WannierModel.num_wann={num_wann}")
+
+
 def _parse_win_projections(
     win_path: Path,
     L_expected: np.ndarray,
@@ -1512,12 +1560,7 @@ def _parse_win_projections(
     blocks, params = _extract_win_blocks_and_params(win_path.read_text(encoding="utf-8"))
     if "select_projections" in blocks or "select_projections" in params:
         raise ValueError(f"{win_path.name}: select_projections is not supported without a .nnkp file")
-    if "spinors" in params:
-        sv = params["spinors"].strip().lower().strip(".")
-        if spinful and sv in ("f", "false", "0", "no"):
-            raise ValueError(f"{win_path.name}: spinors=false cannot align onto a spinful TBModel")
-        if not spinful and sv in ("t", "true", "1", "yes"):
-            raise ValueError(f"{win_path.name}: spinors=true cannot align onto a spinless TBModel")
+    _check_win_params_spin_and_count(params, spinful, num_wann, win_path.name)
 
     num_iter = _parse_win_num_iter(params)
 
@@ -1711,6 +1754,7 @@ def _projection_records(
         has_num_iter = False
         if has_win:
             _, win_params = _extract_win_blocks_and_params(win_p.read_text(encoding="utf-8"))
+            _check_win_params_spin_and_count(win_params, spinful, num_wann, win_p.name)
             num_iter = _parse_win_num_iter(win_params)
             has_num_iter = True
         if nnkp_p.is_file():
@@ -1748,7 +1792,12 @@ def _check_synthetic_spin_metadata(
     except _MissingProjectionsError:
         return   # e.g. export_wannier90 minimal .win without projections block, or no .win/.nnkp
     except ValueError as err:
-        if "conflicts with Wannier90 projection metadata" in str(err) or "mixed spin tags" in str(err):
+        msg = str(err)
+        if (
+            "conflicts with Wannier90 projection metadata" in msg
+            or "mixed spin tags" in msg
+            or "spinors=false" in msg
+        ):
             raise
         warnings.warn(
             f"could not verify spin_order={spin_order!r} against Wannier90 projection metadata: {err}",

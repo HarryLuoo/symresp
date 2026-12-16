@@ -572,7 +572,7 @@ def test_build_model_spinless_3d_and_2d_full_pipeline(tmp_path):
 
 
 def test_build_model_spinless_guards(tmp_path):
-    """Spinless `TBModel` refuses spin observables and `project_eigenpairs`; `spinful` must be a Python bool."""
+    """Spinless `TBModel` refuses spin observables and spinful/spinless `project_eigenpairs` mismatches; `spinful` must be a Python bool."""
     crystal_x, _ = make_ruo2_crystal_and_roig_params("x")
 
     # Reject non-bool spinful
@@ -603,31 +603,24 @@ def test_build_model_spinless_guards(tmp_path):
         wm_sl.project_eigenpairs(m_sf, k2)
 
 
-def test_project_eigenpairs_spinless_win_nnkp_and_fit_eigenpairs(tmp_path):
-    """Spinless `project_eigenpairs` aligns .win and .nnkp projections (with permutation + cell wrap) into `fit_eigenpairs`."""
-    crystal, _ = make_ruo2_crystal_and_roig_params("x")
-    L = crystal.lattice
-    model = sr.build_model(crystal, {"Ru": ["px", "py", "pz"]}, max_shell=2, spinful=False)
-    assert model.spinful is False and model.num_wann == 6
-    rng = np.random.default_rng(20261216)
-    p_true = rng.uniform(-0.35, 0.35, size=len(model.param_names))
-    # Give pz a clear onsite crystal-field split from px/py so wrong orbital swaps trigger onsite residual warning
-    p_map = dict(zip(model.param_names, p_true))
-    iR_tb, H_tb, fc_tb = sr_wb.hopping_blocks(model, p_true, two_d=False)
-
-    # Permute Wannier basis (reverse atoms, reorder orbitals pz, px, py) and wrap orbital 0 by R=(1, 0, 0)
-    # TB order: [Ru0: px(0), py(1), pz(2), Ru1: px(3), py(4), pz(5)]
-    perm_tb_to_w = [5, 3, 4, 2, 0, 1]
-    fc_w = fc_tb[perm_tb_to_w].copy()
-    shift_w = np.zeros((6, 3), dtype=np.int64)
-    shift_w[0] = [1, 0, 0]
-    fc_w[0] += shift_w[0]
-    # Convention-I shift: H'_ab(R') = H_{p[a], p[b]}(R' + s_a - s_b)
+def _shift_and_permute_blocks(
+    iR_tb: np.ndarray,
+    H_tb: np.ndarray,
+    fc_tb: np.ndarray,
+    perm_tb_to_w: list[int],
+    shift_w: np.ndarray,
+    dtau_w: np.ndarray | None = None,
+):
+    """Permute basis, wrap centres by integer `shift_w` (shifting `H_R` accordingly), and optionally displace by `dtau_w`."""
+    n = len(perm_tb_to_w)
+    fc_w = fc_tb[perm_tb_to_w].copy() + shift_w.astype(np.float64)
+    if dtau_w is not None:
+        fc_w = fc_w + np.asarray(dtau_w, dtype=np.float64)
     H_by_R: dict[tuple[int, int, int], np.ndarray] = {}
     for idx_r, rv in enumerate(iR_tb):
         H_p = H_tb[idx_r][np.ix_(perm_tb_to_w, perm_tb_to_w)]
-        for a in range(6):
-            for b in range(6):
+        for a in range(n):
+            for b in range(n):
                 val = H_p[a, b]
                 if val == 0.0:
                     continue
@@ -638,40 +631,60 @@ def test_project_eigenpairs_spinless_win_nnkp_and_fit_eigenpairs(tmp_path):
                 )
                 blk = H_by_R.get(r_new)
                 if blk is None:
-                    blk = np.zeros((6, 6), dtype=np.complex128)
+                    blk = np.zeros((n, n), dtype=np.complex128)
                     H_by_R[r_new] = blk
                 blk[a, b] += val
     iR_w = np.array(sorted(H_by_R.keys()), dtype=np.int64)
     H_w = np.array([H_by_R[tuple(r)] for r in iR_w], dtype=np.complex128)
+    return iR_w, H_w, fc_w
+
+
+def test_project_eigenpairs_spinless_win_nnkp_and_fit_eigenpairs(tmp_path):
+    """Spinless `project_eigenpairs` aligns .win/.nnkp (nonzero dtau, wrap, odd n, s/p/d) into `fit_eigenpairs`."""
+    crystal, _ = make_ruo2_crystal_and_roig_params("x")
+    L = crystal.lattice
+    model = sr.build_model(crystal, {"Ru": ["px", "py", "pz"]}, max_shell=2, spinful=False)
+    assert model.spinful is False and model.num_wann == 6
+    rng = np.random.default_rng(20261216)
+    p_true = rng.uniform(-0.35, 0.35, size=len(model.param_names))
+    p_map = dict(zip(model.param_names, p_true))
+    iR_tb, H_tb, fc_tb = sr_wb.hopping_blocks(model, p_true, two_d=False)
+
+    # Permute Wannier basis (reverse atoms, reorder pz, px, py), wrap orbital 0 by R=(1,0,0),
+    # and displace centres by nonzero dtau (~0.08 A) so Convention-I phase alignment is strictly required.
+    # TB order: [Ru0: px(0), py(1), pz(2), Ru1: px(3), py(4), pz(5)]
+    perm_tb_to_w = [5, 3, 4, 2, 0, 1]
+    shift_w = np.zeros((6, 3), dtype=np.int64)
+    shift_w[0] = [1, 0, 0]
+    dtau_w = np.zeros((6, 3), dtype=np.float64)
+    dtau_w[1] = [0.040, -0.030, 0.035]
+    dtau_w[4] = [-0.035, 0.040, -0.025]
+    iR_w, H_w, fc_w = _shift_and_permute_blocks(iR_tb, H_tb, fc_tb, perm_tb_to_w, shift_w, dtau_w=dtau_w)
 
     wm_sl = sr.WannierModel.from_arrays(crystal, iR_w, H_w, fc_w, spin_order="spinless")
     k_fit = rng.uniform(-0.45, 0.45, size=(18, 3))
 
-    # 1. Explicit spinless .win (spinors = .false.) with permuted orbitals & sites
+    # 1. Explicit spinless .win (spinors = .false.) with nonzero dtau, permutation, and cell wrap
     uc = "\n".join(" ".join(f"{v:.10f}" for v in row) for row in L)
+    win_false_text = "\n".join([
+        "num_wann = 6",
+        "num_iter = 0",
+        "spinors = .false.",
+        "begin unit_cell_cart",
+        "ang",
+        uc,
+        "end unit_cell_cart",
+        "begin projections",
+        "f=0.5,0.5,0.5:pz",
+        "f=0.5,0.5,0.5:px",
+        "f=0.5,0.5,0.5:py",
+        "f=0.0,0.0,0.0:pz",
+        "f=0.0,0.0,0.0:px",
+        "f=0.0,0.0,0.0:py",
+        "end projections",
+    ]) + "\n"
     win_false = tmp_path / "sl_false.win"
-    win_false.write_text(
-        textwrap.dedent(
-            f"""\
-            num_wann = 6
-            num_iter = 0
-            spinors = .false.
-            begin unit_cell_cart
-            ang
-            {uc}
-            end unit_cell_cart
-            begin projections
-            f=0.5,0.5,0.5:pz
-            f=0.5,0.5,0.5:px
-            f=0.5,0.5,0.5:py
-            f=0.0,0.0,0.0:pz
-            f=0.0,0.0,0.0:px
-            f=0.0,0.0,0.0:py
-            end projections
-            """
-        ),
-        encoding="utf-8",
-    )
+    win_false.write_text(win_false_text, encoding="utf-8")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         e_win, a_win = wm_sl.project_eigenpairs(model, k_fit, win_path=win_false)
@@ -681,14 +694,31 @@ def test_project_eigenpairs_spinless_win_nnkp_and_fit_eigenpairs(tmp_path):
     assert fit.converged and fit.rms_error < 1e-12
     assert float(np.max(np.abs(p_fit - p_true))) < 1e-11
 
+    # Counterfactual: omitting the exp(2*pi*i*k.dtau) phase factor must break fit_eigenpairs
+    perm_w_to_tb = [4, 5, 3, 1, 2, 0]
+    E_raw, U_raw = np.linalg.eigh(wm_sl.hamiltonian_k(k_fit))
+    A_unphased = np.swapaxes(U_raw, 1, 2)[:, :, perm_w_to_tb]
+    fit_unphased = sr.fit_eigenpairs(model, k_fit, E_raw, A_unphased)
+    assert fit_unphased.rms_error > 1e-3 and fit_unphased.weight_rms_error > 1e-2
+
+    # Drift guard & explicit max_centre_drift opt-in on spinless models
+    dtau_big = np.zeros((6, 3), dtype=np.float64)
+    dtau_big[1] = [0.55 / L[0, 0], 0.0, 0.0]  # 0.55 A > default 0.45 A, < 0.5 * d_nn
+    iR_big, H_big, fc_big = _shift_and_permute_blocks(iR_tb, H_tb, fc_tb, perm_tb_to_w, shift_w, dtau_w=dtau_big)
+    wm_big = sr.WannierModel.from_arrays(crystal, iR_big, H_big, fc_big, spin_order="spinless")
+    with pytest.raises(ValueError, match="drifted by"):
+        wm_big.project_eigenpairs(model, k_fit[:2], win_path=win_false)
+    e_big, a_big = wm_big.project_eigenpairs(model, k_fit, win_path=win_false, max_centre_drift=0.65)
+    assert sr.fit_eigenpairs(model, k_fit, e_big, a_big).rms_error < 1e-12
+
     # 2. Spinless .win with omitted spinors (Wannier90 default is false)
     win_omit = tmp_path / "sl_omit.win"
-    win_omit.write_text(win_false.read_text(encoding="utf-8").replace("spinors = .false.\n", ""), encoding="utf-8")
+    win_omit.write_text(win_false_text.replace("spinors = .false.\n", ""), encoding="utf-8")
     e_omit, a_omit = wm_sl.project_eigenpairs(model, k_fit, win_path=win_omit)
     assert np.allclose(e_omit, e_win, atol=1e-14)
     assert np.allclose(a_omit, a_win, atol=1e-13)
 
-    # 3. Spinless .nnkp (begin projections) both with .nnkp suffix and non-.nnkp filename
+    # 3. Spinless .nnkp (begin projections) both with .nnkp suffix and non-.nnkp filename (exact num_iter warning)
     # Wannier90 (l=1): mr=1 -> pz, mr=2 -> px, mr=3 -> py
     nnkp_proj_rows = [
         (0.5, 0.5, 0.5, 1, 1),
@@ -702,106 +732,163 @@ def test_project_eigenpairs_spinless_win_nnkp_and_fit_eigenpairs(tmp_path):
         f"  {cx:.8f} {cy:.8f} {cz:.8f}  {lv} {mr} 1\n  0.0 0.0 1.0  1.0 0.0 0.0  1.0"
         for cx, cy, cz, lv, mr in nnkp_proj_rows
     )
-    nnkp_text = textwrap.dedent(
-        f"""\
-        begin real_lattice
-        {uc}
-        end real_lattice
-        begin kpoints
-        1
-          0.0 0.0 0.0
-        end kpoints
-        begin projections
-        6
-        {proj_txt}
-        end projections
-        begin nnkpts
-        1
-          1 1 0 0 0
-        end nnkpts
-        """
-    )
+    nnkp_text = "\n".join([
+        "begin real_lattice", uc, "end real_lattice",
+        "begin kpoints", "1", "  0.0 0.0 0.0", "end kpoints",
+        "begin projections", "6", proj_txt, "end projections",
+        "begin nnkpts", "1", "  1 1 0 0 0", "end nnkpts",
+    ]) + "\n"
     nnkp_file = tmp_path / "sl.nnkp"
     nnkp_file.write_text(nnkp_text, encoding="utf-8")
     nnkp_alias = tmp_path / "sl_nnkp_copy.txt"
     nnkp_alias.write_text(nnkp_text, encoding="utf-8")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
+    with pytest.warns(UserWarning, match="num_iter could not be verified"):
         e_nnkp, a_nnkp = wm_sl.project_eigenpairs(model, k_fit, win_path=nnkp_file)
+    with pytest.warns(UserWarning, match="num_iter could not be verified"):
         e_alias, a_alias = wm_sl.project_eigenpairs(model, k_fit, win_path=nnkp_alias)
     assert np.allclose(e_nnkp, e_win, atol=1e-14)
     assert np.allclose(a_nnkp, a_win, atol=1e-13)
     assert np.allclose(e_alias, e_win, atol=1e-14)
     assert np.allclose(a_alias, a_win, atol=1e-13)
 
-    # 4. Auto-discovered SEED.win from load_wannier90(..., spin_order="spinless")
+    # 4. Auto-discovered SEED.win & SEED.nnkp via load_wannier90(..., spin_order="spinless")
     hr_auto, _, _ = sr.export_wannier90(model, p_map, tmp_path / "auto_sl")
-    (tmp_path / "auto_sl.win").write_text(
-        textwrap.dedent(
-            f"""\
-            num_wann = 6
-            num_iter = 0
-            spinors = .false.
-            begin unit_cell_cart
-            ang
-            {uc}
-            end unit_cell_cart
-            begin atoms_frac
-            Ru 0.0 0.0 0.0
-            Ru 0.5 0.5 0.5
-            end atoms_frac
-            begin projections
-            f=0.0,0.0,0.0:px
-            f=0.0,0.0,0.0:py
-            f=0.0,0.0,0.0:pz
-            f=0.5,0.5,0.5:px
-            f=0.5,0.5,0.5:py
-            f=0.5,0.5,0.5:pz
-            end projections
-            """
-        ),
-        encoding="utf-8",
-    )
+    auto_win_text = "\n".join([
+        "num_wann = 6",
+        "num_iter = 0",
+        "spinors = .false.",
+        "begin unit_cell_cart",
+        "ang",
+        uc,
+        "end unit_cell_cart",
+        "begin projections",
+        "f=0.0,0.0,0.0:px",
+        "f=0.0,0.0,0.0:py",
+        "f=0.0,0.0,0.0:pz",
+        "f=0.5,0.5,0.5:px",
+        "f=0.5,0.5,0.5:py",
+        "f=0.5,0.5,0.5:pz",
+        "end projections",
+    ]) + "\n"
+    (tmp_path / "auto_sl.win").write_text(auto_win_text, encoding="utf-8")
     wm_auto = sr.load_wannier90(hr_auto, crystal, spin_order="spinless", format="hr")
     e_auto, a_auto = wm_auto.project_eigenpairs(model, k_fit)
     fit_auto = sr.fit_eigenpairs(model, k_fit, e_auto, a_auto)
     assert fit_auto.converged and fit_auto.rms_error < 1e-12
 
-    # 4b. Species-block shorthand (Ru:px;py;pz -> sorted pz, px, py per atom in Wannier90 v3.1 order)
-    win_species = tmp_path / "sl_species.win"
-    win_species.write_text(
-        textwrap.dedent(
-            f"""\
-            num_wann = 6
-            num_iter = 0
-            spinors = .false.
-            begin unit_cell_cart
-            ang
-            {uc}
-            end unit_cell_cart
-            begin atoms_frac
-            Ru 0.5 0.5 0.5
-            Ru 0.0 0.0 0.0
-            end atoms_frac
-            begin projections
-            Ru:px;py;pz
-            end projections
-            """
-        ),
-        encoding="utf-8",
+    # 4b. Auto-discovered SEED.nnkp + SEED.win (clean num_iter=0, num_iter>0 warning, contradictory spinors)
+    nnkp_auto_rows = [
+        (0.0, 0.0, 0.0, 1, 2),
+        (0.0, 0.0, 0.0, 1, 3),
+        (0.0, 0.0, 0.0, 1, 1),
+        (0.5, 0.5, 0.5, 1, 2),
+        (0.5, 0.5, 0.5, 1, 3),
+        (0.5, 0.5, 0.5, 1, 1),
+    ]
+    auto_proj_txt = "\n".join(
+        f"  {cx:.8f} {cy:.8f} {cz:.8f}  {lv} {mr} 1\n  0.0 0.0 1.0  1.0 0.0 0.0  1.0"
+        for cx, cy, cz, lv, mr in nnkp_auto_rows
     )
+    auto_nnkp_text = "\n".join([
+        "begin real_lattice", uc, "end real_lattice",
+        "begin kpoints", "1", "  0.0 0.0 0.0", "end kpoints",
+        "begin projections", "6", auto_proj_txt, "end projections",
+        "begin nnkpts", "1", "  1 1 0 0 0", "end nnkpts",
+    ]) + "\n"
+    (tmp_path / "auto_sl.nnkp").write_text(auto_nnkp_text, encoding="utf-8")
+    with warnings.catch_warnings(record=True) as caught_auto:
+        warnings.simplefilter("always")
+        e_an, a_an = wm_auto.project_eigenpairs(model, k_fit)
+    assert not caught_auto
+    assert sr.fit_eigenpairs(model, k_fit, e_an, a_an).rms_error < 1e-12
+
+    # Spinful load_wannier90 on a directory with coincident same-site orbitals + spinless SEED.nnkp or spinors=.false. SEED.win must fail loudly
+    m_sl4 = sr.build_model(crystal, {"Ru": ["px", "py"]}, max_shell=2, spinful=False)
+    p_sl4 = {nm: 0.1 for nm in m_sl4.param_names}
+    hr_sl4, _, _ = sr.export_wannier90(m_sl4, p_sl4, tmp_path / "coinc_sl4")
+    sl4_proj_txt = "\n".join(
+        f"  {cx:.8f} {cy:.8f} {cz:.8f}  1 {mr} 1\n  0.0 0.0 1.0  1.0 0.0 0.0  1.0"
+        for cx, cy, cz, mr in [(0.0, 0.0, 0.0, 2), (0.0, 0.0, 0.0, 3), (0.5, 0.5, 0.5, 2), (0.5, 0.5, 0.5, 3)]
+    )
+    (tmp_path / "coinc_sl4.nnkp").write_text("\n".join([
+        "begin real_lattice", uc, "end real_lattice",
+        "begin kpoints", "1", "  0.0 0.0 0.0", "end kpoints",
+        "begin projections", "4", sl4_proj_txt, "end projections",
+        "begin nnkpts", "1", "  1 1 0 0 0", "end nnkpts",
+    ]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="conflicts with Wannier90 projection metadata"):
+        sr.load_wannier90(hr_sl4, crystal, spin_order="interlaced", format="hr")
+    (tmp_path / "coinc_sl4.nnkp").unlink()
+    (tmp_path / "coinc_sl4.win").write_text("\n".join([
+        "num_wann = 4",
+        "num_iter = 0",
+        "spinors = .false.",
+        "begin unit_cell_cart", "ang", uc, "end unit_cell_cart",
+        "begin projections",
+        "f=0.0,0.0,0.0:px", "f=0.0,0.0,0.0:py",
+        "f=0.5,0.5,0.5:px", "f=0.5,0.5,0.5:py",
+        "end projections",
+    ]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="spinors=false"):
+        sr.load_wannier90(hr_sl4, crystal, spin_order="interlaced", format="hr")
+
+    # SEED.nnkp + SEED.win with num_iter=20 warns; contradictory spinors=.true. raises
+    (tmp_path / "auto_sl.win").write_text(auto_win_text.replace("num_iter = 0", "num_iter = 20"), encoding="utf-8")
+    with pytest.warns(UserWarning, match="num_iter=20"):
+        wm_auto.project_eigenpairs(model, k_fit[:2])
+    (tmp_path / "auto_sl.win").write_text(auto_win_text.replace("spinors = .false.", "spinors = .true."), encoding="utf-8")
+    with pytest.raises(ValueError, match="spinors=true"):
+        wm_auto.project_eigenpairs(model, k_fit[:2])
+
+    # 4c. Species-block shorthand (Ru:px;py;pz -> sorted pz, px, py per atom in Wannier90 v3.1 order)
+    win_species = tmp_path / "sl_species.win"
+    win_species.write_text("\n".join([
+        "num_wann = 6",
+        "num_iter = 0",
+        "spinors = .false.",
+        "begin unit_cell_cart",
+        "ang",
+        uc,
+        "end unit_cell_cart",
+        "begin atoms_frac",
+        "Ru 0.5 0.5 0.5",
+        "Ru 0.0 0.0 0.0",
+        "end atoms_frac",
+        "begin projections",
+        "Ru:px;py;pz",
+        "end projections",
+    ]) + "\n", encoding="utf-8")
     e_sp, a_sp = wm_sl.project_eigenpairs(model, k_fit, win_path=win_species)
     assert np.allclose(e_sp, e_win, atol=1e-14)
     assert np.allclose(a_sp, a_win, atol=1e-13)
 
-    # 5. Guards on spinless .win / .nnkp metadata
+    # 5. Guards on spinless/spinful .win and .nnkp metadata
     win_spinor_true = tmp_path / "sl_bad_true.win"
-    win_spinor_true.write_text(win_false.read_text(encoding="utf-8").replace("spinors = .false.", "spinors = .true."), encoding="utf-8")
+    win_spinor_true.write_text(win_false_text.replace("spinors = .false.", "spinors = .true."), encoding="utf-8")
     with pytest.raises(ValueError, match="spinors=true"):
         wm_sl.project_eigenpairs(model, k_fit[:2], win_path=win_spinor_true)
 
+    win_spinor_typo = tmp_path / "sl_bad_typo.win"
+    win_spinor_typo.write_text(win_false_text.replace("spinors = .false.", "spinors = tru"), encoding="utf-8")
+    with pytest.raises(ValueError, match="unrecognized spinors"):
+        wm_sl.project_eigenpairs(model, k_fit[:2], win_path=win_spinor_typo)
+
+    win_bad_nw = tmp_path / "sl_bad_nw.win"
+    win_bad_nw.write_text(win_false_text.replace("num_wann = 6", "num_wann = 4"), encoding="utf-8")
+    with pytest.raises(ValueError, match="num_wann=4"):
+        wm_sl.project_eigenpairs(model, k_fit[:2], win_path=win_bad_nw)
+
+    # Non-SOC .win (num_wann=6, omitted spinors) must NOT silently pass against a 12-band spinful model
+    model_sf12 = sr.build_model(crystal, {"Ru": ["px", "py", "pz"]}, max_shell=2, spinful=True)
+    iR_sf12, H_sf12, fc_sf12 = sr_wb.hopping_blocks(
+        model_sf12, np.linspace(-0.2, 0.2, len(model_sf12.param_names)), two_d=False
+    )
+    wm_sf12 = sr.WannierModel.from_arrays(crystal, iR_sf12, H_sf12, fc_sf12, spin_order="interlaced")
+    with pytest.raises(ValueError, match="num_wann=6"):
+        wm_sf12.project_eigenpairs(model_sf12, k_fit[:2], win_path=win_omit)
+
     win_spin_sel = tmp_path / "sl_bad_sel.win"
-    win_spin_sel.write_text(win_false.read_text(encoding="utf-8").replace(":pz", ":pz(u)"), encoding="utf-8")
+    win_spin_sel.write_text(win_false_text.replace(":pz", ":pz(u)"), encoding="utf-8")
     with pytest.raises(ValueError, match="spin selector"):
         wm_sl.project_eigenpairs(model, k_fit[:2], win_path=win_spin_sel)
 
@@ -810,50 +897,131 @@ def test_project_eigenpairs_spinless_win_nnkp_and_fit_eigenpairs(tmp_path):
         f"  {cx:.8f} {cy:.8f} {cz:.8f}  {lv} {mr} 1\n  0.0 0.0 1.0  1.0 0.0 0.0  1.0\n  1  0.0 0.0 1.0"
         for cx, cy, cz, lv, mr in nnkp_proj_rows
     )
-    nnkp_spinor_only.write_text(
-        textwrap.dedent(
-            f"""\
-            begin real_lattice
-            {uc}
-            end real_lattice
-            begin kpoints
-            1
-              0.0 0.0 0.0
-            end kpoints
-            begin spinor_projections
-            6
-            {spinor_rows}
-            end spinor_projections
-            begin nnkpts
-            1
-              1 1 0 0 0
-            end nnkpts
-            """
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="missing projections block"):
+    nnkp_spinor_only.write_text("\n".join([
+        "begin real_lattice", uc, "end real_lattice",
+        "begin kpoints", "1", "  0.0 0.0 0.0", "end kpoints",
+        "begin spinor_projections", "6", spinor_rows, "end spinor_projections",
+        "begin nnkpts", "1", "  1 1 0 0 0", "end nnkpts",
+    ]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="conflicts with Wannier90 projection metadata"):
         wm_sl.project_eigenpairs(model, k_fit[:2], win_path=nnkp_spinor_only)
 
-    # Onsite symmetry warning fires when a spinless .win breaks onsite symmetry (swap pz <-> px on one Ru site only)
-    H_aniso = H_w.copy()
-    r0_idx = int(np.flatnonzero((iR_w[:, 0] == 0) & (iR_w[:, 1] == 0) & (iR_w[:, 2] == 0))[0])
-    # Indices 0 and 3 in H_w are pz; set a large distinct onsite energy on pz vs px/py
-    H_aniso[r0_idx] = np.diag([5.0, 0.0, 0.0, 5.0, 0.0, 0.0])
-    wm_aniso = sr.WannierModel.from_arrays(crystal, iR_w, H_aniso, fc_w, spin_order="spinless")
+    nnkp_both = tmp_path / "sl_both.nnkp"
+    nnkp_both.write_text("\n".join([
+        "begin real_lattice", uc, "end real_lattice",
+        "begin kpoints", "1", "  0.0 0.0 0.0", "end kpoints",
+        "begin projections", "6", proj_txt, "end projections",
+        "begin spinor_projections", "6", spinor_rows, "end spinor_projections",
+        "begin nnkpts", "1", "  1 1 0 0 0", "end nnkpts",
+    ]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="contains both projections and spinor_projections"):
+        wm_sl.project_eigenpairs(model, k_fit[:2], win_path=nnkp_both)
+
+    # 6. Clean symmetric H_aniso: 0 warnings unswapped; onsite warning when pz <-> px swapped on one Ru site
+    p_aniso = p_true.copy()
+    idx_e1 = model.param_names.index("e1")
+    idx_e3 = model.param_names.index("e3")
+    idx_e4 = model.param_names.index("e4")
+    p_aniso[idx_e1], p_aniso[idx_e3], p_aniso[idx_e4] = 0.0, 0.0, 5.0
+    iR_an_tb, H_an_tb, fc_an_tb = sr_wb.hopping_blocks(model, p_aniso, two_d=False)
+    iR_an, H_an, fc_an = _shift_and_permute_blocks(iR_an_tb, H_an_tb, fc_an_tb, perm_tb_to_w, shift_w)
+    wm_aniso = sr.WannierModel.from_arrays(crystal, iR_an, H_an, fc_an, spin_order="spinless")
+    with warnings.catch_warnings(record=True) as caught_an:
+        warnings.simplefilter("always")
+        wm_aniso.project_eigenpairs(model, k_fit[:2], win_path=win_false)
+    assert not caught_an
     win_swapped = tmp_path / "sl_swapped.win"
     swapped_lines = []
-    for ln in win_false.read_text(encoding="utf-8").splitlines():
-        s = ln.strip()
-        if s == "f=0.5,0.5,0.5:pz":
+    for ln in win_false_text.splitlines():
+        if ln == "f=0.5,0.5,0.5:pz":
             swapped_lines.append("f=0.5,0.5,0.5:px")
-        elif s == "f=0.5,0.5,0.5:px":
+        elif ln == "f=0.5,0.5,0.5:px":
             swapped_lines.append("f=0.5,0.5,0.5:pz")
         else:
             swapped_lines.append(ln)
     win_swapped.write_text("\n".join(swapped_lines) + "\n", encoding="utf-8")
     with pytest.warns(UserWarning, match="onsite H\\(R=0\\) symmetry residual"):
         wm_aniso.project_eigenpairs(model, k_fit[:2], win_path=win_swapped)
+
+    # 7. Odd num_wann: 1-band s (l=0) and 5-band d (l=2, mr=1..5) spinless .win and .nnkp round-trip
+    L_cub = np.diag([4.0, 4.0, 4.0])
+    uc_cub = "\n".join(" ".join(f"{v:.10f}" for v in row) for row in L_cub)
+    cr_pt = sr.prepare_crystal_from_arrays(L_cub, [[0.0, 0.0, 0.0]], ["Pt"])
+    for orbs, win_proj, nnkp_l_mr in (
+        (["s"], "Pt: s", [(0, 1)]),
+        (["dz2", "dx2-y2", "dxy", "dyz", "dxz"], "Pt: d", [(2, 1), (2, 2), (2, 3), (2, 4), (2, 5)]),
+    ):
+        m_odd = sr.build_model(cr_pt, {"Pt": orbs}, max_shell=2, spinful=False)
+        n_odd = m_odd.num_wann
+        assert n_odd == len(orbs) and n_odd % 2 == 1
+        p_odd = rng.uniform(-0.3, 0.3, size=len(m_odd.param_names))
+        iR_o, H_o, fc_o = sr_wb.hopping_blocks(m_odd, p_odd, two_d=False)
+        # Wannier90 mr order for d is [dz2, dxz, dyz, dx2-y2, dxy]
+        w90_names = [sr_wb._MR_TO_ORB[(lv, mr)] for lv, mr in nnkp_l_mr]
+        perm_o = [list(m_odd.orbital_labels).index(nm) for nm in w90_names]
+        iR_ow, H_ow, fc_ow = _shift_and_permute_blocks(iR_o, H_o, fc_o, perm_o, np.zeros((n_odd, 3), dtype=np.int64))
+        wm_odd = sr.WannierModel.from_arrays(cr_pt, iR_ow, H_ow, fc_ow, spin_order="spinless")
+        w_odd = tmp_path / f"odd_{n_odd}.win"
+        w_odd.write_text("\n".join([
+            f"num_wann = {n_odd}",
+            "num_iter = 0",
+            "spinors = .false.",
+            "begin unit_cell_cart", "ang", uc_cub, "end unit_cell_cart",
+            "begin atoms_frac", "Pt 0.0 0.0 0.0", "end atoms_frac",
+            "begin projections", win_proj, "end projections",
+        ]) + "\n", encoding="utf-8")
+        e_ow, a_ow = wm_odd.project_eigenpairs(m_odd, k_fit, win_path=w_odd)
+        assert sr.fit_eigenpairs(m_odd, k_fit, e_ow, a_ow).rms_error < 1e-12
+
+        nnkp_o = tmp_path / f"odd_{n_odd}.nnkp"
+        rows_o = "\n".join(
+            f"  0.0 0.0 0.0  {lv} {mr} 1\n  0.0 0.0 1.0  1.0 0.0 0.0  1.0"
+            for lv, mr in nnkp_l_mr
+        )
+        nnkp_o.write_text("\n".join([
+            "begin real_lattice", uc_cub, "end real_lattice",
+            "begin kpoints", "1", "  0.0 0.0 0.0", "end kpoints",
+            "begin projections", str(n_odd), rows_o, "end projections",
+            "begin nnkpts", "1", "  1 1 0 0 0", "end nnkpts",
+        ]) + "\n", encoding="utf-8")
+        with pytest.warns(UserWarning, match="num_iter could not be verified"):
+            e_on, a_on = wm_odd.project_eigenpairs(m_odd, k_fit, win_path=nnkp_o)
+        assert sr.fit_eigenpairs(m_odd, k_fit, e_on, a_on).rms_error < 1e-12
+
+
+def test_project_eigenpairs_spinful_wrapped_onsite_symmetry_guard(tmp_path):
+    """Wrapped spinful orbitals still fail loudly on interlaced-vs-blocked onsite symmetry mismatch."""
+    L = np.diag([3.0, 3.0, 4.0])
+    cr = sr.prepare_crystal_from_arrays(L, [[0.0, 0.0, 0.0]], ["Fe"], [[1.0, 0.0, 0.0]])
+    model = sr.build_model(cr, {"Fe": ["s", "pz"]}, max_shell=1, spinful=True)
+    assert model.num_wann == 4
+    rng = np.random.default_rng(1216)
+    p = rng.uniform(-0.4, 0.4, size=len(model.param_names))
+    iR_tb, H_tb, fc_tb = sr_wb.hopping_blocks(model, p, two_d=False)
+
+    # Blocked order [s_up(0), pz_up(2), s_dn(1), pz_dn(3)] with s wrapped to (1,0,0) and pz at (0,0,0)
+    perm_blk = [0, 2, 1, 3]
+    shift_blk = np.array([[1, 0, 0], [0, 0, 0], [1, 0, 0], [0, 0, 0]], dtype=np.int64)
+    iR_blk, H_blk, fc_blk = _shift_and_permute_blocks(iR_tb, H_tb, fc_tb, perm_blk, shift_blk)
+    # In-plane SS along x (sz == 0) so _check_spn_spin_signs is silent and onsite symmetry guard is decisive
+    SS_R = np.zeros((len(iR_blk), 4, 4, 3), dtype=np.complex128)
+    r0_idx = int(np.flatnonzero((iR_blk[:, 0] == 0) & (iR_blk[:, 1] == 0) & (iR_blk[:, 2] == 0))[0])
+    for orb in (0, 1):
+        SS_R[r0_idx, orb, orb + 2, 0] = 1.0
+        SS_R[r0_idx, orb + 2, orb, 0] = 1.0
+    wm_blk_as_spn = sr.WannierModel.from_arrays(cr, iR_blk, H_blk, fc_blk, spin_order="spn", SS_R=SS_R)
+    uc = "\n".join(" ".join(f"{v:.10f}" for v in row) for row in L)
+    win_inter = tmp_path / "fe_inter.win"
+    win_inter.write_text("\n".join([
+        "num_wann = 4",
+        "num_iter = 0",
+        "spinors = .true.",
+        "begin unit_cell_cart", "ang", uc, "end unit_cell_cart",
+        "begin atoms_frac", "Fe 0.0 0.0 0.0", "end atoms_frac",
+        "begin projections", "Fe: s; pz", "end projections",
+    ]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="onsite H\\(R=0\\) symmetry residual"):
+        wm_blk_as_spn.project_eigenpairs(model, [[0.1, 0.2, 0.3]], win_path=win_inter)
 
 
 # ------------------------------------------------------------------ 3. check_elements & file guard
