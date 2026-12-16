@@ -553,15 +553,16 @@ def _onsite_same_site_basis(model: TBModel, idx_m: np.ndarray, idx_q: np.ndarray
     return np.vstack((B.real, B.imag))
 
 
-def _check_onsite_symmetry(wm: "WannierModel", model: TBModel, perm: list[int]) -> None:
-    """Compare same-site H_w90(R=0)[perm] onsite symmetry residual for declared vs alternate spin order."""
+def _check_onsite_symmetry(
+    wm: "WannierModel", model: TBModel, perm: list[int], R_shift: np.ndarray
+) -> None:
+    """Compare same-site H_w90(R=0)[perm] onsite symmetry residual (and spin-order swap when spinful)."""
     n = model.num_wann
-    if n < 4 or n % 2 != 0:
+    if model.spinful and (n < 4 or n % 2 != 0):
         return
-    r0_w = np.flatnonzero((wm._iRvec[:, 0] == 0) & (wm._iRvec[:, 1] == 0) & (wm._iRvec[:, 2] == 0))
-    if len(r0_w) == 0:
+    r_map = {(int(r[0]), int(r[1]), int(r[2])): idx for idx, r in enumerate(wm._iRvec)}
+    if not r_map:
         return
-    H0_w = wm._H_R[int(r0_w[0])]
     diff_fc = model.frac_centres[:, None, :] - model.frac_centres[None, :, :]
     same_site = np.linalg.norm(diff_fc @ wm._lattice, axis=2) < 1e-3
     idx_m, idx_q = np.nonzero(same_site)
@@ -570,15 +571,19 @@ def _check_onsite_symmetry(wm: "WannierModel", model: TBModel, perm: list[int]) 
     A = _onsite_same_site_basis(model, idx_m, idx_q)
     if A is None:
         return
-    M = n // 2
-    if wm._spin_order == "blocked":
-        alt_map = [2 * w if w < M else 2 * (w - M) + 1 for w in range(n)]
-    else:
-        alt_map = [w // 2 if w % 2 == 0 else (w // 2) + M for w in range(n)]
-    perm_alt = [alt_map[w] for w in perm]
+    r_int = np.rint(R_shift).astype(np.int64)
 
     def _fit_resid(p_idx: list[int]) -> float:
-        sub = H0_w[np.ix_(p_idx, p_idx)][idx_m, idx_q]
+        sub = np.zeros(len(idx_m), dtype=np.complex128)
+        for k_i, (m, q) in enumerate(zip(idx_m, idx_q)):
+            dr = (
+                int(r_int[m, 0] - r_int[q, 0]),
+                int(r_int[m, 1] - r_int[q, 1]),
+                int(r_int[m, 2] - r_int[q, 2]),
+            )
+            r_idx = r_map.get(dr)
+            if r_idx is not None:
+                sub[k_i] = wm._H_R[r_idx, p_idx[m], p_idx[q]]
         y = np.concatenate((sub.real, sub.imag))
         yn = float(np.linalg.norm(y))
         if yn <= 1e-14:
@@ -589,6 +594,23 @@ def _check_onsite_symmetry(wm: "WannierModel", model: TBModel, perm: list[int]) 
         return float(np.linalg.norm(A @ coef - y) / yn)
 
     resid_decl = _fit_resid(perm)
+    if not model.spinful:
+        if resid_decl > 0.1:
+            warnings.warn(
+                f"project_eigenpairs: onsite H(R=0) symmetry residual is {resid_decl:.3e} (> 0.1); "
+                "orbital ordering or gauge may not match TBModel",
+                UserWarning,
+                stacklevel=3,
+            )
+        return
+
+    M = n // 2
+    if wm._spin_order == "blocked":
+        alt_map = [2 * w if w < M else 2 * (w - M) + 1 for w in range(n)]
+    else:
+        alt_map = [w // 2 if w % 2 == 0 else (w // 2) + M for w in range(n)]
+    perm_alt = [alt_map[w] for w in perm]
+
     resid_alt = _fit_resid(perm_alt)
     if resid_decl > 1e-2 and resid_decl > 10.0 * resid_alt:
         alt_name = "interlaced" if wm._spin_order == "blocked" else "blocked"
@@ -971,12 +993,19 @@ class WannierModel:
         atom) and raises `ValueError` if any projection or Wannier centre meets or exceeds that limit."""
         if not isinstance(model, TBModel):
             raise ValueError("model must be a TBModel")
-        if not model.spinful:
-            raise ValueError("project_eigenpairs requires a spinful TBModel")
+        wm_spinful = self._spin_order != "spinless"
+        if model.spinful and not wm_spinful:
+            raise ValueError(
+                "project_eigenpairs requires a spinful WannierModel for a spinful TBModel "
+                "(got spin_order='spinless')"
+            )
+        if not model.spinful and wm_spinful:
+            raise ValueError(
+                f"project_eigenpairs requires a spinless WannierModel for a spinless TBModel "
+                f"(got spin_order={self._spin_order!r})"
+            )
         max_centre_drift = _check_real(max_centre_drift, "max_centre_drift", positive=True)
         k, _ = _kpoints(kpoints_frac, allow_single=False)
-        if self._spin_order == "spinless":
-            raise ValueError("project_eigenpairs requires a spinful WannierModel")
         if not np.allclose(self._lattice, model.crystal.lattice, atol=self._lattice_atol, rtol=0.0):
             diff = float(np.max(np.abs(self._lattice - model.crystal.lattice)))
             raise ValueError(
@@ -1016,11 +1045,12 @@ class WannierModel:
                 stacklevel=2,
             )
 
-        _check_spn_spin_signs(self, records)
+        if model.spinful:
+            _check_spn_spin_signs(self, records)
         perm, R_shift = _match_projections_to_tb(
             records, self._frac_centres, self._lattice, model, max_centre_drift=max_centre_drift
         )
-        _check_onsite_symmetry(self, model, perm)
+        _check_onsite_symmetry(self, model, perm, R_shift)
         dtau = self._frac_centres[perm] - model.frac_centres - R_shift      # (n, 3), unwrapped residual
         phase = np.exp(2j * np.pi * (k @ dtau.T))                           # (nk, n)
 
@@ -1381,20 +1411,27 @@ def _check_axis_vec(vec, target: tuple[float, float, float], label: str) -> None
 
 
 def _parse_nnkp_projections(
-    nnkp_path: Path, L_expected: np.ndarray, num_wann: int, *, lattice_atol: float = 1e-3,
+    nnkp_path: Path,
+    L_expected: np.ndarray,
+    num_wann: int,
+    *,
+    spinful: bool = True,
+    lattice_atol: float = 1e-3,
 ) -> list[tuple[np.ndarray, str, str]]:
     from wannierberri.w90files.nnkp import parse_nnkp
     parsed = parse_nnkp(nnkp_path.read_text(encoding="utf-8"))
     L_nnkp = np.asarray(parsed["real_lattice"], dtype=np.float64)
     if not np.allclose(L_nnkp, L_expected, atol=lattice_atol, rtol=0.0):
         raise ValueError(f"{nnkp_path.name}: real_lattice disagrees with WannierModel.lattice")
-    if "spinor_projections" not in parsed:
+    block_key = "spinor_projections" if spinful else "projections"
+    if block_key not in parsed:
+        kind = "spinful" if spinful else "spinless"
         raise _MissingProjectionsError(
-            f"{nnkp_path.name}: missing spinor_projections block required for spinful TBModel alignment"
+            f"{nnkp_path.name}: missing {block_key} block required for {kind} TBModel alignment"
         )
-    projs = parsed["spinor_projections"]
+    projs = parsed[block_key]
     if len(projs) != num_wann:
-        raise ValueError(f"{nnkp_path.name}: spinor_projections count {len(projs)} != num_wann={num_wann}")
+        raise ValueError(f"{nnkp_path.name}: {block_key} count {len(projs)} != num_wann={num_wann}")
     records: list[tuple[np.ndarray, str, str]] = []
     for idx, p in enumerate(projs):
         lv, mr, rv = int(p["l"]), int(p["mr"]), int(p["r"])
@@ -1406,14 +1443,17 @@ def _parse_nnkp_projections(
         if lv > 0:
             _check_axis_vec(p["z-axis"], (0.0, 0.0, 1.0), "orbital z")
             _check_axis_vec(p["x-axis"], (1.0, 0.0, 0.0), "orbital x")
-        _check_axis_vec(p["spin-axis"], (0.0, 0.0, 1.0), "spin")
-        sp_int = int(p["spin"])
-        if sp_int == 1:
-            sp_tag = "up"
-        elif sp_int == -1:
-            sp_tag = "dn"
+        if spinful:
+            _check_axis_vec(p["spin-axis"], (0.0, 0.0, 1.0), "spin")
+            sp_int = int(p["spin"])
+            if sp_int == 1:
+                sp_tag = "up"
+            elif sp_int == -1:
+                sp_tag = "dn"
+            else:
+                raise ValueError(f"{nnkp_path.name}: invalid spin={sp_int} on projection {idx + 1}")
         else:
-            raise ValueError(f"{nnkp_path.name}: invalid spin={sp_int} on projection {idx + 1}")
+            sp_tag = ""
         records.append((np.asarray(p["center"], dtype=np.float64), _MR_TO_ORB[(lv, mr)], sp_tag))
     return records
 
@@ -1466,6 +1506,7 @@ def _parse_win_projections(
     num_wann: int,
     *,
     crystal: PreparedCrystal | None = None,
+    spinful: bool = True,
     lattice_atol: float = 1e-3,
 ) -> tuple[list[tuple[np.ndarray, str, str]], int]:
     blocks, params = _extract_win_blocks_and_params(win_path.read_text(encoding="utf-8"))
@@ -1473,8 +1514,10 @@ def _parse_win_projections(
         raise ValueError(f"{win_path.name}: select_projections is not supported without a .nnkp file")
     if "spinors" in params:
         sv = params["spinors"].strip().lower().strip(".")
-        if sv in ("f", "false", "0", "no"):
+        if spinful and sv in ("f", "false", "0", "no"):
             raise ValueError(f"{win_path.name}: spinors=false cannot align onto a spinful TBModel")
+        if not spinful and sv in ("t", "true", "1", "yes"):
+            raise ValueError(f"{win_path.name}: spinors=true cannot align onto a spinless TBModel")
 
     num_iter = _parse_win_num_iter(params)
 
@@ -1519,9 +1562,13 @@ def _parse_win_projections(
         if line.lower() == "random" or line.lower().startswith("random"):
             raise ValueError(f"{win_path.name}: 'random' projections cannot identify orbital basis labels")
         # Extract optional trailing spin selector (u), (d), (u,d), (d,u) or [u], [d]
-        line_spins = ("up", "dn")
+        line_spins = ("up", "dn") if spinful else ("",)
         m_sp = re.search(r"[\(\[](u\s*,\s*d|d\s*,\s*u|u|d)[\)\]]\s*$", line, flags=re.IGNORECASE)
         if m_sp:
+            if not spinful:
+                raise ValueError(
+                    f"{win_path.name}: spin selector {m_sp.group(0).strip()!r} is not valid for a spinless TBModel"
+                )
             sp_tok = re.sub(r"\s+", "", m_sp.group(1).lower())
             line = line[:m_sp.start()].strip()
             if sp_tok == "u":
@@ -1621,7 +1668,7 @@ def _is_nnkp_file(path: Path) -> bool:
     if path.suffix.lower() == ".nnkp":
         return True
     text = path.read_text(encoding="utf-8", errors="replace")
-    return bool(re.search(r"^\s*begin\s+spinor_projections\b", text, flags=re.IGNORECASE | re.MULTILINE))
+    return bool(re.search(r"^\s*begin\s+(?:spinor_projections|nnkpts)\b", text, flags=re.IGNORECASE | re.MULTILINE))
 
 
 def _projection_records(
@@ -1634,6 +1681,7 @@ def _projection_records(
     *,
     lattice_atol: float = 1e-3,
 ) -> tuple[list[tuple[np.ndarray, str, str]], int, bool]:
+    spinful = spin_order != "spinless"
     if win_path is not None:
         if not isinstance(win_path, (str, Path)) or not str(win_path).strip():
             raise ValueError("win_path must be a nonempty path string or Path")
@@ -1641,11 +1689,13 @@ def _projection_records(
         if not wp.is_file():
             raise ValueError(f"win_path {win_path!r} does not exist")
         if _is_nnkp_file(wp):
-            records = _parse_nnkp_projections(wp, L_expected, num_wann, lattice_atol=lattice_atol)
+            records = _parse_nnkp_projections(
+                wp, L_expected, num_wann, spinful=spinful, lattice_atol=lattice_atol
+            )
             num_iter, has_num_iter = 0, False
         else:
             records, num_iter = _parse_win_projections(
-                wp, L_expected, num_wann, crystal=crystal, lattice_atol=lattice_atol
+                wp, L_expected, num_wann, crystal=crystal, spinful=spinful, lattice_atol=lattice_atol
             )
             has_num_iter = True
     else:
@@ -1664,10 +1714,12 @@ def _projection_records(
             num_iter = _parse_win_num_iter(win_params)
             has_num_iter = True
         if nnkp_p.is_file():
-            records = _parse_nnkp_projections(nnkp_p, L_expected, num_wann, lattice_atol=lattice_atol)
+            records = _parse_nnkp_projections(
+                nnkp_p, L_expected, num_wann, spinful=spinful, lattice_atol=lattice_atol
+            )
         elif has_win:
             records, num_iter = _parse_win_projections(
-                win_p, L_expected, num_wann, crystal=crystal, lattice_atol=lattice_atol
+                win_p, L_expected, num_wann, crystal=crystal, spinful=spinful, lattice_atol=lattice_atol
             )
             has_num_iter = True
         else:
@@ -1773,7 +1825,7 @@ def _match_projections_to_tb(
 
     for m in range(n):
         lbl_m = model.orbital_labels[m]
-        orb_m, sp_m = lbl_m[:-2], lbl_m[-2:]
+        orb_m, sp_m = (lbl_m[:-2], lbl_m[-2:]) if model.spinful else (lbl_m, "")
         tau_m = model.frac_centres[m]
         matches: list[tuple[float, int, np.ndarray]] = []
         for w, (proj_fc, orb_w, sp_w) in enumerate(records):

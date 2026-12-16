@@ -142,7 +142,7 @@ If the loaded `WannierModel` lacks a matrix required by your settings, `compute_
 
 ## 6. Project a projection-gauge Wannier90 model onto a `TBModel`
 
-For a projection-gauge (`num_iter=0`) spinful Wannier90 model with `wm.num_wann == model.num_wann` whose
+For a projection-gauge (`num_iter=0`) Wannier90 model (spinful or spinless, matching `model.spinful`) with `wm.num_wann == model.num_wann` whose
 `SEED.nnkp` or `SEED.win` (or an explicit `win_path`, which accepts either `.win` or `.nnkp`) specifies
 standard crystal-frame $s$, $p$, or $d$ projections, call
 `WannierModel.project_eigenpairs(model, kpoints_frac, *, win_path=None, max_centre_drift=0.45)` to map
