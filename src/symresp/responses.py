@@ -29,6 +29,10 @@ from .wb_bridge import (WannierModel, _check_wannier_two_d, _k_space_ops, build_
 
 WB_DEGEN_FLOOR = 1e-7          # data_K.py:338 zeroes 1/(E_i - E_j) below this
 ROUNDOFF_C = 16.0              # multiplier on eps_float64 * S_dk(E)
+_FERMI_TAIL_KT = 64.0          # exp(-64) = 1.6e-28; matches native_engine._Q_EDGES = [-64, 64]
+_GAUSS_TAIL_SIGMA = 12.0       # exp(-72) = 5.4e-32
+_W_SCALE_KEYS = frozenset(("velvel", "velspin", "spinvelvel", "velomega",
+                           "velmorb", "omegamorb", "omegaspin", "qm_band"))
 SCALE_2D = {"ahc": 1e-8, "hall_vector": 1e-8, "drude": 1e-8, "shc": 1e-8, "spin_drude": 1e-8,
             "meeo_orb": 1e-8, "meeo_spin": 1e-8, "lfahe_spin_fsea": 1e-8, "lfahe_spin": 1e-8,
             "bcd": 1.0, "quantum_metric": 1.0, "quantum_metric_sea": 1.0,
@@ -343,33 +347,71 @@ def _validate(model, params, observables, efermi, nk, kshift, temp_k, eta_ev, ta
                 symmetry_atol=symmetry_atol, symmetry_abs_tol=symmetry_abs_tol, dE=dE, p=p, surface=surface)
 
 
+# ------------------------------------------------------------------ Fermi-surface support window
+def _surface_weight_halfwidth(temp_k: float, eta_ev: float, dE: float | None) -> float:
+    """Half-width around `efermi` outside which Fermi-surface weight `w` is zero/negligible."""
+    if temp_k == 0.0 and eta_ev == 0.0:
+        return float(dE)
+    return _FERMI_TAIL_KT * ne.KB_EV * temp_k + _GAUSS_TAIL_SIGMA * eta_ev
+
+
+def _k_near_efermi(E_K: np.ndarray, ef: np.ndarray, half_width: float) -> np.ndarray:
+    """Boolean mask `(nk,)` of k-points with at least one band within `half_width` of some `ef`."""
+    if len(ef) == 1:
+        return np.any(np.abs(E_K - ef[0]) <= half_width, axis=1)
+    idx = np.searchsorted(ef, E_K)
+    lo_ok = (idx > 0) & ((E_K - ef[np.maximum(idx - 1, 0)]) <= half_width)
+    hi_ok = (idx < len(ef)) & ((ef[np.minimum(idx, len(ef) - 1)] - E_K) <= half_width)
+    return np.any(lo_ok | hi_ok, axis=1)
+
+
 # ------------------------------------------------------------------ Davis-Kahan roundoff scale
 def _cluster_scale_k(key, E, cl, f, w, L, r, d2, dvr_norm, dcross, d_sq, kap, v2, v_sq, s2, j2, j_row,
                      f_band, L_band, A, a_row, rotAA, F_mat, ext):
     """Per-energy Davis-Kahan pre-cancellation magnitude bound at one k-point (unscaled by kernel const)."""
     nb = len(E)
-    nE = f.shape[1]
+    nE = (f if f is not None else w).shape[1]
     out = np.zeros(nE, dtype=np.float64)
     if key == "count":
         return out
+    is_w_key = key in _W_SCALE_KEYS
 
     # Fast vectorized path when all clusters are singletons (|C| == 1) and internal terms only
     if len(cl) == nb and not ext:
+        if is_w_key:
+            act = np.flatnonzero(np.any(w, axis=1))
+            if len(act) == 0:
+                return out
+            wa = np.abs(w[act]).T
+            if key == "velvel":
+                return wa @ v2[act, act]
+            if key == "velspin":
+                return wa @ np.sqrt(v2[act, act] * s2[act, act])
+            if key == "spinvelvel":
+                return wa @ np.sqrt(j2[act, act] * v2[act, act])
+            if key == "velomega":
+                return wa @ (np.sqrt(v2[act, act]) * (dcross[act] * kap[act]).sum(axis=1))
+            if key == "omegaspin":
+                return wa @ ((dcross[act] * kap[act]).sum(axis=1) * np.sqrt(s2[act, act]))
+            if key == "qm_band":
+                qm_p = (3.0 * d2[act] + 2.0 * np.sqrt(d2[act]) * dvr_norm[act]) * kap[act]
+                return wa @ qm_p.sum(axis=1)
+            if key == "velmorb":
+                dE = np.abs(E[None, :] - E[act, None])
+                bMm = (dcross[act] * dE * kap[act]).sum(axis=1)
+                return wa @ (np.sqrt(v2[act, act]) * bMm)
+            if key == "omegamorb":
+                dE = np.abs(E[None, :] - E[act, None])
+                bOm_pre = dcross[act].sum(axis=1)
+                bOm_c = (dcross[act] * kap[act]).sum(axis=1)
+                bMm_pre = (dcross[act] * dE).sum(axis=1)
+                bMm_c = (dcross[act] * dE * kap[act]).sum(axis=1)
+                return wa @ (bOm_pre * bMm_c + bOm_c * bMm_pre)
         if key == "spin":
             return np.abs(f).T @ np.sqrt(np.diag(s2))
-        if key == "velvel":
-            return np.abs(w).T @ np.diag(v2)
-        if key == "velspin":
-            return np.abs(w).T @ np.sqrt(np.diag(v2) * np.diag(s2))
-        if key == "spinvelvel":
-            return np.abs(w).T @ np.sqrt(np.diag(j2) * np.diag(v2))
         if key == "omega":
             df = np.abs(f[:, None, :] - f[None, :, :])
             return np.abs(f).T @ dcross.sum(axis=1) + np.einsum('ij,ije->e', dcross * kap, df)
-        if key == "velomega":
-            return np.abs(w).T @ (np.sqrt(np.diag(v2)) * (dcross * kap).sum(axis=1))
-        if key == "omegaspin":
-            return np.abs(w).T @ ((dcross * kap).sum(axis=1) * np.sqrt(np.diag(s2)))
         if key == "spinomega":
             d_abs = np.sqrt(d2)
             jg_abs = np.sqrt(j2) * np.abs(r)
@@ -378,9 +420,6 @@ def _cluster_scale_k(key, E, cl, f, w, L, r, d2, dvr_norm, dcross, d_sq, kap, v2
             pair_w = 2.0 * (jg_abs * d_abs + (djg * d_abs + jg_abs * dda) * kap)
             df = np.abs(f[:, None, :] - f[None, :, :])
             return 0.5 * np.einsum('ij,ije->e', pair_w, df)
-        if key == "qm_band":
-            qm_p = (3.0 * d2 + 2.0 * np.sqrt(d2) * dvr_norm) * kap
-            return np.abs(w).T @ qm_p.sum(axis=1)
         if key == "morb":
             dE = np.abs(E[None, :] - E[:, None])
             e_dc = dcross * dE
@@ -388,22 +427,13 @@ def _cluster_scale_k(key, E, cl, f, w, L, r, d2, dvr_norm, dcross, d_sq, kap, v2
             dL = np.abs(L[:, None, :] - L[None, :, :])
             return (np.abs(f).T @ e_dc.sum(axis=1) + np.einsum('ij,ije->e', e_dc * kap, df)
                     + 2.0 * (np.abs(L).T @ dcross.sum(axis=1) + np.einsum('ij,ije->e', dcross * kap, dL)))
-        if key == "velmorb":
-            dE = np.abs(E[None, :] - E[:, None])
-            bMm = (dcross * dE * kap).sum(axis=1)
-            return np.abs(w).T @ (np.sqrt(np.diag(v2)) * bMm)
-        if key == "omegamorb":
-            dE = np.abs(E[None, :] - E[:, None])
-            bOm_pre = dcross.sum(axis=1)
-            bOm_c = (dcross * kap).sum(axis=1)
-            bMm_pre = (dcross * dE).sum(axis=1)
-            bMm_c = (dcross * dE * kap).sum(axis=1)
-            return np.abs(w).T @ (bOm_pre * bMm_c + bOm_c * bMm_pre)
 
     bV_l_ax = np.sqrt(v_sq.sum(axis=1)) if key == "pert" else None
     bS_l = np.sqrt(s2.sum(axis=1)) if (key == "pert" and s2 is not None) else None
     a_norm_mat = np.linalg.norm(A, axis=-1) if (ext and A is not None) else None
     for ic, (a, b) in enumerate(cl):
+        if is_w_key and not np.any(w[ic]):
+            continue
         if key == "spin":
             out += np.abs(f[ic]) * math.sqrt(float(s2[a:b, a:b].sum()))
         elif key == "velvel":
@@ -646,25 +676,68 @@ def _wb_classes():
             self.transformInv = transform_odd if (spec.rank + int(spec.axial)) % 2 else transform_ident
             self.comment = f"symresp {name}"
 
+        def _hot_mult(self, data_K) -> int:
+            if not self.cfg["use_irred_kpt"]:
+                return 1
+            n_tot = float(np.prod(self.cfg["nk"]))
+            return max(1, int(round(float(data_K.Kpoint.factor) * (n_tot / float(data_K.nk)))))
+
         def __call__(self, data_K):
             cfg = self.cfg
             ext, sct = cfg["external_terms"], cfg["spin_current_type"]
-            acc = ne.ClusterAccumulator([self.name], cfg["efermi"], temp_k=cfg["temp_k"], eta_ev=cfg["eta_ev"],
+            ef = cfg["efermi"]
+            acc = ne.ClusterAccumulator([self.name], ef, temp_k=cfg["temp_k"], eta_ev=cfg["eta_ev"],
                                         dE=cfg["dE"])
             obs_key, obs_kind, _ = ne.OBSERVABLE_KERNELS[self.name]
+            is_surf = obs_kind == "w"
             use_morb_cut = obs_kind == "morb" and bool(ext)
             keys = ["hplus", "omega"] if use_morb_cut else sorted(ne.trace_keys([self.name]))
-            forms = {key: formula(key, data_K, ext, sct) for key in keys}
             E_K = data_K.E_K
             nb = E_K.shape[1]
             want_scale = bool(cfg["measure_sym"] and not cfg["use_irred_kpt"])
-            scale_sum = np.zeros(len(cfg["efermi"]), dtype=np.float64) if want_scale else None
+            scale_sum = np.zeros(len(ef), dtype=np.float64) if want_scale else None
+            acc_k = acc.sums[self.name]
+
+            half_w = None
+            k_has_w = k_need_st = None
+            if is_surf:
+                ef_min, ef_max = float(ef[0]), float(ef[-1])
+                half_w = _surface_weight_halfwidth(cfg["temp_k"], cfg["eta_ev"], cfg["dE"])
+                cl_margin = nb * cfg["degen_thresh"] + 1e-12 * (abs(ef_min) + abs(ef_max) + half_w)
+                k_has_w = _k_near_efermi(E_K, ef, half_w + cl_margin)
+                if self.step_tracker is not None and len(self.step_tracker.dk_vecs) > 0:
+                    st_hw = self.step_tracker.step_window_ev
+                    if math.isinf(st_hw):
+                        k_need_st = np.ones(data_K.nk, dtype=bool)
+                    else:
+                        st_margin = nb * cfg["degen_thresh"] + 1e-12 * (abs(ef_min) + abs(ef_max) + st_hw)
+                        k_need_st = np.any(
+                            (E_K >= ef_min - st_hw - st_margin) & (E_K <= ef_max + st_hw + st_margin),
+                            axis=1,
+                        )
+                if not np.any(k_has_w):
+                    if k_need_st is not None and np.any(k_need_st):
+                        V_all = data_K.Xbar("Ham", 1)
+                        for ik in np.flatnonzero(k_need_st):
+                            E = E_K[ik]
+                            cl = ne.clusters(E, cfg["degen_thresh"])
+                            Ebar = np.array([E[a:b].mean() for a, b in cl])
+                            self.step_tracker.observe(V_all[ik], cl, Ebar)
+                    if self.hot is not None:
+                        self.hot.deposit(self.name, id(data_K), None, mult=self._hot_mult(data_K))
+                    return ScaledEnergyResult(
+                        Energies=ef, data=np.zeros_like(acc_k), scale=scale_sum,
+                        transformTR=self.transformTR, transformInv=self.transformInv,
+                        rank=self.rank, save_mode="", comment=self.comment,
+                    )
+
+            forms = {key: formula(key, data_K, ext, sct) for key in keys}
 
             V_all = v2_all = v_sq_all = s2_all = j2_all = j_row_all = None
             d2_all = dvr_norm_all = dcross_all = d_sq_all = r_all = kap_all = None
             A_all = a_row_all = rotAA_all = F_all = None
             need_D = False
-            if self.step_tracker is not None:
+            if self.step_tracker is not None and (not is_surf or (k_need_st is not None and np.any(k_need_st))):
                 V_all = data_K.Xbar("Ham", 1)
             if want_scale and obs_key != "count":
                 need_D = obs_key in ("omega", "morb", "velomega", "velmorb", "omegamorb",
@@ -717,76 +790,113 @@ def _wb_classes():
 
             use_cut = obs_kind == "f" and obs_key == "qm_sea"
             use_spinomega_pairs = obs_kind == "f" and obs_key == "spinomega"
-            acc_k = acc.sums[self.name]
             incs = np.zeros((data_K.nk,) + acc_k.shape) if self.hot is not None else None
             for ik in range(data_K.nk):
-                E = E_K[ik]
-                cl = ne.clusters(E, cfg["degen_thresh"])
-                Ebar = np.array([E[a:b].mean() for a, b in cl])
-                if self.step_tracker is not None:
-                    self.step_tracker.observe(V_all[ik], cl, Ebar)
-                f, w, L = ne.occupation_weights(Ebar, cfg["efermi"], temp_k=cfg["temp_k"],
-                                                eta_ev=cfg["eta_ev"], dE=cfg["dE"])
-                if use_cut:
+                if is_surf:
+                    need_st_k = k_need_st is not None and bool(k_need_st[ik])
+                    has_w_k = bool(k_has_w[ik])
+                    if not has_w_k and not need_st_k:
+                        continue
+                    E = E_K[ik]
+                    cl = ne.clusters(E, cfg["degen_thresh"])
+                    Ebar = np.array([E[a:b].mean() for a, b in cl])
+                    if need_st_k:
+                        self.step_tracker.observe(V_all[ik], cl, Ebar)
+                    if not has_w_k:
+                        continue
+                    if cfg["temp_k"] == 0.0 and cfg["eta_ev"] == 0.0:
+                        f, w, L = ne.occupation_weights(Ebar, ef, temp_k=0.0, eta_ev=0.0, dE=cfg["dE"])
+                        act_idx = np.flatnonzero(np.any(w != 0.0, axis=1))
+                    else:
+                        active_mask = np.abs(ef[None, :] - Ebar[:, None]) <= half_w
+                        cand_idx = np.flatnonzero(np.any(active_mask, axis=1))
+                        if len(cand_idx) == 0:
+                            continue
+                        w = np.zeros((len(cl), len(ef)), dtype=np.float64)
+                        _, w_act, _ = ne.occupation_weights(Ebar[cand_idx], ef, temp_k=cfg["temp_k"],
+                                                            eta_ev=cfg["eta_ev"], dE=cfg["dE"])
+                        w[cand_idx] = np.where(active_mask[cand_idx], w_act, 0.0)
+                        act_idx = np.flatnonzero(np.any(w != 0.0, axis=1))
+                        f = L = None
+                    if len(act_idx) == 0:
+                        continue
                     f_obj = forms[obs_key]
-                    for ic in range(len(cl) - 1):
-                        df = f[ic] - f[ic + 1]
-                        if np.any(df):
-                            n = cl[ic][1]
-                            tr = f_obj.trace(ik, np.arange(0, n), np.arange(n, nb))
-                            inc = np.tensordot(df, tr, axes=0)
-                            acc_k += inc
-                            if incs is not None:
-                                incs[ik] += inc
-                elif use_spinomega_pairs:
-                    f_obj = forms["spinomega"]
-                    for ic in range(len(cl) - 1):
-                        a_c, b_c = cl[ic]
-                        idx_c = np.arange(a_c, b_c)
-                        fc = f[ic]
-                        for id_ in range(ic + 1, len(cl)):
-                            df = fc - f[id_]
-                            if np.any(df):
-                                a_d, b_d = cl[id_]
-                                tr_cd = np.trace(f_obj.nn(ik, idx_c, np.arange(a_d, b_d)), axis1=0, axis2=1).real
-                                inc = np.tensordot(df, tr_cd, axes=0)
-                                acc_k += inc
-                                if incs is not None:
-                                    incs[ik] += inc
-                elif use_morb_cut:
-                    hplus = forms["hplus"]
-                    om_obj = forms["omega"]
-                    inc = np.zeros_like(acc_k)
-                    for ic in range(len(cl) - 1):
-                        df = f[ic] - f[ic + 1]
-                        if np.any(df):
-                            n = cl[ic][1]
-                            inc -= np.tensordot(df, hplus.trace(ik, np.arange(0, n), np.arange(n, nb)), axes=0)
-                    if np.any(f[-1]):
-                        inc -= np.tensordot(f[-1], hplus.trace(ik, np.arange(0, nb), np.arange(nb, nb)), axes=0)
-                    tr_om = np.array([
-                        om_obj.trace(ik, np.arange(a, b),
-                                     np.concatenate((np.arange(0, a), np.arange(b, nb)))) for a, b in cl])
-                    inc += 2.0 * np.einsum('ce,ca->ea', L + Ebar[:, None] * f, tr_om)
+                    tr_act = np.array([
+                        f_obj.trace(ik, np.arange(cl[ic][0], cl[ic][1]),
+                                    np.concatenate((np.arange(0, cl[ic][0]), np.arange(cl[ic][1], nb))))
+                        for ic in act_idx
+                    ])
+                    inc = np.tensordot(w[act_idx].T, tr_act, axes=(1, 0))
                     acc_k += inc
                     if incs is not None:
                         incs[ik] = inc
                 else:
-                    traces = {}
-                    for key in keys:
-                        f_obj = forms[key]
-                        traces[key] = np.array([
-                            f_obj.trace(ik, np.arange(a, b),
-                                        np.concatenate((np.arange(0, a), np.arange(b, nb)))) for a, b in cl])
-                    if obs_kind == "morb":
-                        inc = (-np.einsum('ce,ca->ea', f, traces["hminus"])
-                               + 2 * np.einsum('ce,ca->ea', L, traces["omega"]))
+                    E = E_K[ik]
+                    cl = ne.clusters(E, cfg["degen_thresh"])
+                    Ebar = np.array([E[a:b].mean() for a, b in cl])
+                    if self.step_tracker is not None:
+                        self.step_tracker.observe(V_all[ik], cl, Ebar)
+                    f, w, L = ne.occupation_weights(Ebar, ef, temp_k=cfg["temp_k"],
+                                                    eta_ev=cfg["eta_ev"], dE=cfg["dE"])
+                    if use_cut:
+                        f_obj = forms[obs_key]
+                        for ic in range(len(cl) - 1):
+                            df = f[ic] - f[ic + 1]
+                            if np.any(df):
+                                n = cl[ic][1]
+                                tr = f_obj.trace(ik, np.arange(0, n), np.arange(n, nb))
+                                inc = np.tensordot(df, tr, axes=0)
+                                acc_k += inc
+                                if incs is not None:
+                                    incs[ik] += inc
+                    elif use_spinomega_pairs:
+                        f_obj = forms["spinomega"]
+                        for ic in range(len(cl) - 1):
+                            a_c, b_c = cl[ic]
+                            idx_c = np.arange(a_c, b_c)
+                            fc = f[ic]
+                            for id_ in range(ic + 1, len(cl)):
+                                df = fc - f[id_]
+                                if np.any(df):
+                                    a_d, b_d = cl[id_]
+                                    tr_cd = np.trace(f_obj.nn(ik, idx_c, np.arange(a_d, b_d)), axis1=0, axis2=1).real
+                                    inc = np.tensordot(df, tr_cd, axes=0)
+                                    acc_k += inc
+                                    if incs is not None:
+                                        incs[ik] += inc
+                    elif use_morb_cut:
+                        hplus = forms["hplus"]
+                        om_obj = forms["omega"]
+                        inc = np.zeros_like(acc_k)
+                        for ic in range(len(cl) - 1):
+                            df = f[ic] - f[ic + 1]
+                            if np.any(df):
+                                n = cl[ic][1]
+                                inc -= np.tensordot(df, hplus.trace(ik, np.arange(0, n), np.arange(n, nb)), axes=0)
+                        if np.any(f[-1]):
+                            inc -= np.tensordot(f[-1], hplus.trace(ik, np.arange(0, nb), np.arange(nb, nb)), axes=0)
+                        tr_om = np.array([
+                            om_obj.trace(ik, np.arange(a, b),
+                                         np.concatenate((np.arange(0, a), np.arange(b, nb)))) for a, b in cl])
+                        inc += 2.0 * np.einsum('ce,ca->ea', L + Ebar[:, None] * f, tr_om)
+                        acc_k += inc
+                        if incs is not None:
+                            incs[ik] = inc
                     else:
-                        wt = f if obs_kind == "f" else w
-                        inc = np.tensordot(wt.T, traces[obs_key], axes=(1, 0))
-                    acc_k += inc
-                    if incs is not None:
-                        incs[ik] = inc
+                        traces = {}
+                        for key in keys:
+                            f_obj = forms[key]
+                            traces[key] = np.array([
+                                f_obj.trace(ik, np.arange(a, b),
+                                            np.concatenate((np.arange(0, a), np.arange(b, nb)))) for a, b in cl])
+                        if obs_kind == "morb":
+                            inc = (-np.einsum('ce,ca->ea', f, traces["hminus"])
+                                   + 2 * np.einsum('ce,ca->ea', L, traces["omega"]))
+                        else:
+                            inc = np.tensordot(f.T, traces[obs_key], axes=(1, 0))
+                        acc_k += inc
+                        if incs is not None:
+                            incs[ik] = inc
                 if want_scale:
                     if obs_key == "count":
                         wt = f if obs_kind == "f" else w
@@ -819,11 +929,11 @@ def _wb_classes():
                             r_k = d2_k = dvr_k = dc_k = dsq_k = kap_k = None
                         f_band = L_band = None
                         if len(cl) != nb and obs_key in ("omega", "morb", "spinomega", "qm_sea", "pert"):
-                            f_band = np.empty((nb, len(cfg["efermi"])), dtype=np.float64)
+                            f_band = np.empty((nb, len(ef)), dtype=np.float64)
                             for ic, (a, b) in enumerate(cl):
                                 f_band[a:b] = f[ic]
                             if obs_key == "morb":
-                                L_band = np.empty((nb, len(cfg["efermi"])), dtype=np.float64)
+                                L_band = np.empty((nb, len(ef)), dtype=np.float64)
                                 for ic, (a, b) in enumerate(cl):
                                     L_band[a:b] = L[ic]
                         elif obs_key in ("omega", "morb", "spinomega", "qm_sea", "pert"):
@@ -850,15 +960,11 @@ def _wb_classes():
             if self.hot is not None:            # single-k increments in output units: const / prod(nk)
                 const = ne.OBSERVABLE_KERNELS[self.name][2](data_K.cell_volume, cfg["tau_fs"])
                 n_tot = float(np.prod(cfg["nk"]))
-                if cfg["use_irred_kpt"]:
-                    mult = max(1, int(round(float(data_K.Kpoint.factor) * (n_tot / float(data_K.nk)))))
-                else:
-                    mult = 1
-                self.hot.deposit(self.name, id(data_K), incs * (const / n_tot), mult=mult)
+                self.hot.deposit(self.name, id(data_K), incs * (const / n_tot), mult=self._hot_mult(data_K))
             scale = None
             if want_scale:
                 scale = scale_sum * abs(ne.OBSERVABLE_KERNELS[self.name][2](data_K.cell_volume, cfg["tau_fs"])) / data_K.nk
-            return ScaledEnergyResult(Energies=cfg["efermi"], data=data, scale=scale, transformTR=self.transformTR,
+            return ScaledEnergyResult(Energies=ef, data=data, scale=scale, transformTR=self.transformTR,
                                       transformInv=self.transformInv, rank=self.rank, save_mode="",
                                       comment=self.comment)
 
@@ -895,6 +1001,23 @@ class _SurfaceStepTracker:
         self.ef_max = float(efermi[-1])
         self.w_eff = float(w_eff)
         self.max_step_ev = 0.0
+        self.step_window_ev = 0.0 if len(self.dk_vecs) == 0 else math.inf
+
+    def bind_system(self, system) -> None:
+        """Rigorous upper bound on `max(6 * w_eff, 2 * ||P_C (v . dk_d) P_C||_2)` from `H(R)`."""
+        if len(self.dk_vecs) == 0:
+            self.step_window_ev = 0.0
+            return
+        H_R = np.asarray(system.get_R_mat("Ham"))
+        cR = np.asarray(system.rvec.cRvec)
+        d_shift = np.asarray(system.rvec.shifts_diff_cart)
+        max_b = 0.0
+        for dk in self.dk_vecs:
+            proj = (cR @ dk)[:, None, None] + (d_shift @ dk)[None, :, :]
+            b_d = float(np.linalg.norm(proj * H_R, axis=(1, 2)).sum())
+            if b_d > max_b:
+                max_b = b_d
+        self.step_window_ev = max(6.0 * self.w_eff, 2.0 * max_b * (1.0 + 1e-12))
 
     def observe(self, V_k: np.ndarray, cl: list[tuple[int, int]], Ebar: np.ndarray) -> None:
         if len(self.dk_vecs) == 0:
@@ -938,9 +1061,14 @@ class _HotspotTracker:
             if name == "ahc":
                 c = ne.hall_to_ahc(slot["hall_vector"])
             elif name == "lfahe_spin":
-                c = slot["meeo_spin"] + slot["lfahe_spin_fsea"]
+                s_surf, s_sea = slot["meeo_spin"], slot["lfahe_spin_fsea"]
+                if s_surf is None and s_sea is None:
+                    continue
+                c = s_sea if s_surf is None else (s_surf if s_sea is None else (s_surf + s_sea))
             else:
                 c = slot[name]
+                if c is None:
+                    continue
             flat = c.reshape(c.shape[0], c.shape[1], -1)
             if self.symmetrize:
                 flat = flat @ self.projectors[name].T
@@ -983,6 +1111,8 @@ def _run_wannierberri(model, base, cfg, hot=None, step_tracker=None):
         else:
             system = prepare_wannier_run_system(wb, model, two_d=cfg["two_d"],
                                                 external_terms=cfg["external_terms"])
+        if step_tracker is not None:
+            step_tracker.bind_system(system)
         if cfg["use_irred_kpt"]:
             k_ops = _k_space_ops(model.crystal)
             pg = system.pointgroup

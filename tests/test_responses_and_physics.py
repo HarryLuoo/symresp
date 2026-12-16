@@ -764,3 +764,250 @@ def test_historical_physics_spot_checks_qwz_bhz_ruo2_kubo_and_2d_slab_unwrapping
     cfg_2d_strict = dict(cfg_2d_floor, symmetry_abs_tol=0.1)
     with pytest.raises(ValueError, match="breaks the magnetic point group"):
         sr_resp._finish(m_v25, raw_bcd, {"bcd": None}, ("bcd",), cfg_2d_strict, raw_available=True)
+
+
+def test_zero_weight_skip_parity_all_modes_and_options(monkeypatch):
+    """Zero-weight tile/k/cluster skipping matches unskipped evaluation across all 18 observables & 4 broadening modes."""
+    cr_x, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(cr_x, {"Ru": ["dxy"]}, max_shell=3)
+    p3 = dict(RUO2_3SHELL_JX_PARAMS)
+    all_obs = sr.ALL_OBSERVABLES
+
+    def _run_pair(model, params, obs, **kw):
+        with warnings.catch_warnings(record=True) as w_skip:
+            warnings.simplefilter("always")
+            r_skip = sr.compute_responses(model, params, obs, **kw)
+        with monkeypatch.context() as mp:
+            mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+            with warnings.catch_warnings(record=True) as w_ref:
+                warnings.simplefilter("always")
+                r_ref = sr.compute_responses(model, params, obs, **kw)
+        for o in obs:
+            assert np.allclose(r_skip.values[o], r_ref.values[o], rtol=1e-14, atol=1e-15), (
+                f"mismatch on {o} with {kw}: max diff={float(np.max(np.abs(r_skip.values[o] - r_ref.values[o]))):.3e}"
+            )
+            v_s, v_r = r_skip.symmetry_violations[o], r_ref.symmetry_violations[o]
+            assert (v_s is None and v_r is None) or (v_s is not None and v_r is not None and abs(v_s - v_r) < 1e-14)
+        assert sorted(str(w.message) for w in w_skip) == sorted(str(w.message) for w in w_ref)
+        return r_skip, r_ref
+
+    # 1) All 4 broadening modes (Fermi-Dirac, Gaussian, Hermite & Legendre convolution, T=eta=0 dE grid)
+    #    on disjoint/edge Fermi energies, both full grid and irreducible wedge
+    modes = [
+        dict(efermi=np.array([-1.35, 0.0, 1.95]), temp_k=77.0, eta_ev=0.0),
+        dict(efermi=np.array([-1.35, 0.0, 1.95]), temp_k=0.0, eta_ev=0.01),
+        dict(efermi=np.array([-1.35, 0.0, 1.95]), temp_k=77.0, eta_ev=0.003),   # eta <= kT (Gauss-Hermite)
+        dict(efermi=np.array([-1.35, 0.0, 1.95]), temp_k=30.0, eta_ev=0.01),    # eta > kT (Gauss-Legendre)
+        dict(efermi=np.linspace(-1.4, -1.2, 5), temp_k=0.0, eta_ev=0.0),        # uniform dE grid
+    ]
+    for mkw in modes:
+        for irred in (False, True):
+            _run_pair(m3, p3, all_obs, nk=(6, 6, 6), kshift=(0.0, 0.0, 0.0), use_irred_kpt=irred, **mkw)
+
+    # Also verify exact Davis-Kahan scale parity via _run_wannierberri on a degenerate-cluster-straddling mesh
+    cfg_sc = sr_resp._validate(
+        m3, p3, all_obs, np.array([-1.35, 0.0, 1.95]), (6, 6, 6), (0.0, 0.0, 0.0),
+        77.0, 0.0, 1.0, 1e-3, "auto", False, False, False, "simple", 1e-6, 1e-9,
+    )
+    base_sc = sr_ne.base_observables(cfg_sc["names"])
+    raw_skip, sc_skip = sr_resp._run_wannierberri(m3, base_sc, cfg_sc)
+    with monkeypatch.context() as mp:
+        mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+        raw_ref, sc_ref = sr_resp._run_wannierberri(m3, base_sc, cfg_sc)
+    for b in base_sc:
+        assert np.allclose(raw_skip[b], raw_ref[b], rtol=1e-14, atol=1e-15)
+        assert np.allclose(sc_skip[b], sc_ref[b], rtol=1e-14, atol=1e-15)
+
+    # 2) two_d=True parity
+    cr_2d = sr.prepare_crystal(VAC_MOS2_V10)
+    m_2d = sr.build_model(cr_2d, {"Mo": ["s"], "S": ["s"]}, max_shell=2)
+    p_2d = {nm: float(v) for nm, v in zip(m_2d.param_names, np.linspace(0.05, 0.22, len(m_2d.param_names)))}
+    E_2d = m_2d.bands(sr_ne.mesh((6, 6, 1), (0.0, 0.0, 0.0)), p_2d)
+    ef_2d = np.array([float(E_2d.min() - 0.5), float(np.median(E_2d)), float(E_2d.max() + 0.5)])
+    _run_pair(m_2d, p_2d, ("dos", "drude", "bcd", "gme_orb", "quantum_metric"),
+              efermi=ef_2d, nk=(6, 6, 1), temp_k=77.0, two_d=True)
+
+    # 3) external_terms=True parity on a multi-band WannierModel with AA, BB, CC, FF
+    L_box = np.eye(3) * 3.5
+    cr_p1 = sr.prepare_crystal_from_arrays(L_box, [[0.0, 0.0, 0.0]], ["Fe"], [[0.2, 0.3, 0.9]])
+    H_ext = {
+        (0, 0, 0): np.diag([-1.2, 1.2]).astype(np.complex128),
+        (1, 0, 0): np.array([[0.3, 0.05], [0.05, -0.3]], dtype=np.complex128),
+        (-1, 0, 0): np.array([[0.3, 0.05], [0.05, -0.3]], dtype=np.complex128),
+        (0, 1, 0): np.array([[0.1, 0.04j], [-0.04j, -0.1]], dtype=np.complex128),
+        (0, -1, 0): np.array([[0.1, 0.04j], [-0.04j, -0.1]], dtype=np.complex128),
+    }
+    nR_e = len(H_ext)
+    AA_e = np.zeros((nR_e, 2, 2, 3), dtype=np.complex128)
+    AA_e[0, 0, 1, 0] = 0.25 + 0.1j
+    AA_e[0, 1, 0, 0] = 0.25 - 0.1j
+    BB_e = np.zeros((nR_e, 2, 2, 3), dtype=np.complex128)
+    BB_e[0, 0, 1, 1] = 0.15
+    BB_e[0, 1, 0, 1] = 0.15
+    CC_e = np.zeros((nR_e, 2, 2, 3), dtype=np.complex128)
+    CC_e[0, 0, 0, 2] = 0.12
+    CC_e[0, 1, 1, 2] = -0.12
+    FF_e = np.zeros((nR_e, 2, 2, 3, 3), dtype=np.complex128)
+    FF_e[0, 0, 0, 0, 0] = 0.3
+    FF_e[0, 1, 1, 1, 1] = 0.2
+    wm_ext = sr.WannierModel(
+        make_wb_system(
+            L_box, np.zeros((2, 3)), H_ext,
+            extra={"AA": AA_e, "BB": BB_e, "CC": CC_e, "FF": FF_e},
+            internal_only=False,
+        ),
+        cr_p1,
+        spin_order="interlaced",
+    )
+    _run_pair(
+        wm_ext, None,
+        ("dos", "drude", "bcd", "gme_orb", "meeo_orb", "meeo_spin", "quantum_metric", "lfahe_spin", "morb"),
+        efermi=np.array([-1.2, 0.0, 1.2]), nk=(4, 4, 4), temp_k=77.0, external_terms=True, symmetry="raw",
+    )
+
+
+def test_zero_weight_empty_tile_skips_formulas_and_drains_hotspot_pending(monkeypatch):
+    """On gapped/empty tiles, WannierBerri formulas are not constructed and _HotspotTracker.pending drains cleanly."""
+    cr_x, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(cr_x, {"Ru": ["dxy"]}, max_shell=3)
+    p3 = dict(RUO2_3SHELL_JX_PARAMS)
+    E_max = float(m3.bands(sr_ne.mesh((6, 6, 6), (0.0, 0.0, 0.0)), p3).max())
+    ef_gap = E_max + 2.0  # > 2 eV above top band -> empty on every tile for 77 K, eta=5 meV, and dE=0.05
+
+    hot_instances: list[sr_resp._HotspotTracker] = []
+    orig_hot_init = sr_resp._HotspotTracker.__init__
+
+    def _spy_hot_init(self, *args, **kwargs):
+        orig_hot_init(self, *args, **kwargs)
+        hot_instances.append(self)
+
+    monkeypatch.setattr(sr_resp._HotspotTracker, "__init__", _spy_hot_init)
+
+    with sr_wb.wb_context():
+        from wannierberri.formula import covariant as frml
+        from wannierberri.formula.formula import FormulaProduct
+
+        counts = {"VelVel": 0, "VelOmega": 0, "OmegaS": 0, "FormulaProduct": 0, "QuantumMetric_ab": 0}
+        for cname, cls in (
+            ("VelVel", frml.VelVel),
+            ("VelOmega", frml.VelOmega),
+            ("OmegaS", frml.OmegaS),
+            ("FormulaProduct", FormulaProduct),
+            ("QuantumMetric_ab", frml.QuantumMetric_ab),
+        ):
+            orig_init = cls.__init__
+
+            def _make_spy(name, fn):
+                def _spy(self, *args, **kwargs):
+                    counts[name] += 1
+                    return fn(self, *args, **kwargs)
+                return _spy
+
+            monkeypatch.setattr(cls, "__init__", _make_spy(cname, orig_init))
+
+        # 1) Pure Fermi-surface observables in gap across 3 broadening regimes -> 0 formula constructions!
+        surf_obs = ("dos", "drude", "bcd", "gme_orb", "meeo_orb", "meeo_spin", "quantum_metric")
+        for mkw in (
+            dict(efermi=ef_gap, temp_k=77.0, eta_ev=0.0),
+            dict(efermi=ef_gap, temp_k=0.0, eta_ev=0.005),
+            dict(efermi=np.array([ef_gap, ef_gap + 0.05, ef_gap + 0.10]), temp_k=0.0, eta_ev=0.0),
+        ):
+            for irred in (False, True):
+                res = sr.compute_responses(m3, p3, surf_obs, nk=(8, 8, 8), use_irred_kpt=irred, **mkw)
+                for o in surf_obs:
+                    assert np.array_equal(res.values[o], np.zeros_like(res.values[o]))
+        assert all(v == 0 for v in counts.values()), counts
+        assert hot_instances and all(len(h.pending) == 0 for h in hot_instances)
+
+        # 2) Hybrid lfahe_spin (= meeo_spin + lfahe_spin_fsea) in gap:
+        #    meeo_spin skips OmegaS completely while lfahe_spin_fsea evaluates & hotspot pending drains cleanly!
+        for irred in (False, True):
+            r_hyb = sr.compute_responses(
+                m3, p3, ("meeo_spin", "lfahe_spin", "lfahe_spin_fsea"),
+                efermi=ef_gap, nk=(6, 6, 6), temp_k=77.0, use_irred_kpt=irred,
+            )
+            assert np.array_equal(r_hyb.values["meeo_spin"], np.zeros_like(r_hyb.values["meeo_spin"]))
+            assert np.allclose(r_hyb.values["lfahe_spin"], r_hyb.values["lfahe_spin_fsea"], rtol=0.0, atol=1e-15)
+        assert counts["OmegaS"] == 0
+        assert all(len(h.pending) == 0 for h in hot_instances)
+
+        # 3) Partially active multi-tile mesh (near band top): some tiles skipped (< total tiles)
+        ef_edge = E_max - 0.02
+        counts["VelOmega"] = 0
+        counts["FormulaProduct"] = 0
+        nk_multi = (16, 16, 16)
+        nk_div, _ = sr_resp._tile_grid(nk_multi, m3.num_wann, False)
+        n_tiles = int(np.prod(nk_div))
+        assert n_tiles > 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            r_edge = sr.compute_responses(
+                m3, p3, ("bcd", "gme_orb"), efermi=ef_edge, nk=nk_multi, temp_k=0.0, eta_ev=0.005,
+            )
+        assert 0 < counts["VelOmega"] < n_tiles, (counts["VelOmega"], n_tiles)
+        # VelOmega subclasses FormulaProduct, so FormulaProduct counts both VelOmega and VelMorbExact
+        assert counts["FormulaProduct"] == 2 * counts["VelOmega"] < 2 * n_tiles, (counts, n_tiles)
+        assert float(np.max(np.abs(r_edge.values["gme_orb"]))) >= 0.0
+        assert all(len(h.pending) == 0 for h in hot_instances)
+
+
+def test_zero_weight_surface_step_tracker_and_hotspot_warnings_unchanged(monkeypatch):
+    """_SurfaceStepTracker max_step_ev & warnings and _hotspot_warnings stay identical even when w-tiles skip."""
+    cr_x, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(cr_x, {"Ru": ["dxy"]}, max_shell=3)
+    p3 = dict(RUO2_3SHELL_JX_PARAMS)
+    E_max = float(m3.bands(sr_ne.mesh((6, 6, 6), (0.5, 0.5, 0.5)), p3).max())
+
+    # Choose efermi slightly above E_max (outside 12 * eta_ev = 0.06 eV -> ALL tiles skip w!)
+    # yet within 2 * step_c on coarse nk=(6, 6, 6) -> _SurfaceStepTracker MUST still observe & warn identically!
+    ef_near = E_max + 0.15
+    trackers: list[sr_resp._SurfaceStepTracker] = []
+    orig_st_init = sr_resp._SurfaceStepTracker.__init__
+
+    def _spy_st_init(self, *args, **kwargs):
+        orig_st_init(self, *args, **kwargs)
+        trackers.append(self)
+
+    monkeypatch.setattr(sr_resp._SurfaceStepTracker, "__init__", _spy_st_init)
+
+    with warnings.catch_warnings(record=True) as w_skip:
+        warnings.simplefilter("always")
+        sr.compute_responses(
+            m3, p3, ("drude", "gme_orb"), efermi=ef_near, nk=(6, 6, 6), kshift=(0.5, 0.5, 0.5),
+            temp_k=0.0, eta_ev=0.005,
+        )
+    st_skip = trackers[-1]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+        with warnings.catch_warnings(record=True) as w_ref:
+            warnings.simplefilter("always")
+            sr.compute_responses(
+                m3, p3, ("drude", "gme_orb"), efermi=ef_near, nk=(6, 6, 6), kshift=(0.5, 0.5, 0.5),
+                temp_k=0.0, eta_ev=0.005,
+            )
+    st_ref = trackers[-1]
+
+    assert st_ref.max_step_ev > 0.0
+    assert st_skip.max_step_ev == st_ref.max_step_ev
+    assert sorted(str(w.message) for w in w_skip) == sorted(str(w.message) for w in w_ref)
+    assert any("effective broadening" in str(w.message) for w in w_skip)
+
+    # Hotspot warnings on a narrow pocket + hybrid lfahe_spin match identically before/after skipping
+    ef_pocket = E_max - 0.05
+    with warnings.catch_warnings(record=True) as w_hot_skip:
+        warnings.simplefilter("always")
+        sr.compute_responses(
+            m3, p3, ("drude", "lfahe_spin"), efermi=ef_pocket, nk=(6, 6, 6), kshift=(0.5, 0.5, 0.5),
+            temp_k=20.0,
+        )
+    with monkeypatch.context() as mp:
+        mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+        with warnings.catch_warnings(record=True) as w_hot_ref:
+            warnings.simplefilter("always")
+            sr.compute_responses(
+                m3, p3, ("drude", "lfahe_spin"), efermi=ef_pocket, nk=(6, 6, 6), kshift=(0.5, 0.5, 0.5),
+                temp_k=20.0,
+            )
+    assert sorted(str(w.message) for w in w_hot_skip) == sorted(str(w.message) for w in w_hot_ref)
+    assert any("hotspot" in str(w.message).lower() for w in w_hot_skip)
