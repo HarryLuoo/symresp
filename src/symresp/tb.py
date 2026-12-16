@@ -18,7 +18,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from scipy import sparse
+from scipy import linalg as scipy_linalg, sparse
 import magnetictb as mtb
 from magnetictb import ExplicitPolynomialBasis, MagneticTBError, root_of_unity, symbol
 from pymatgen.core import Lattice
@@ -1224,7 +1224,10 @@ def fit_eigenpairs(model, kpoints_frac, ref_bands, ref_vectors, *, band_indices=
 
     R_acc = R_aug[:, :P]
     rhs_acc = R_aug[:, P]
-    U_s, s_vals, Vt_s = np.linalg.svd(R_acc, full_matrices=False)
+    try:
+        U_s, s_vals, Vt_s = np.linalg.svd(R_acc, full_matrices=False)
+    except np.linalg.LinAlgError:
+        U_s, s_vals, Vt_s = scipy_linalg.svd(R_acc, full_matrices=False, lapack_driver="gesvd")
     if len(s_vals) == 0 or s_vals[0] == 0.0:
         rank = 0
         x = np.zeros(P, dtype=np.float64)

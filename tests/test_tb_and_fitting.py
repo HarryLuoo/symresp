@@ -11,6 +11,7 @@ import warnings
 
 import numpy as np
 import pytest
+import scipy.linalg
 import symresp as sr
 import symresp.tb as sr_tb
 
@@ -511,3 +512,94 @@ def test_fit_eigenpairs_streamed_qr_svd_overdetermined_rank_deficient_and_underd
     assert np.allclose([fit_dup.params[nm] for nm in big_model.param_names], x_ref_dup, atol=1e-11, rtol=1e-11)
     assert abs(fit_dup.weight_rms_error - unw_dup) <= 1e-12
     assert abs(unw_dup - w_rms_dup) > 1e-2  # proves unweighted residual in underdetermined regime too!
+
+
+def test_fit_eigenpairs_gesvd_fallback_on_svd_nonconvergence(monkeypatch):
+    """Fallback to scipy.linalg.svd(..., lapack_driver='gesvd') when np.linalg.svd raises LinAlgError."""
+    crystal, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(crystal, {"Ru": ["dxy"]}, max_shell=3)
+    rng = np.random.default_rng(20260415)
+    kpts = rng.uniform(-0.5, 0.5, (16, 3))
+    p_true = dict(RUO2_3SHELL_JX_PARAMS)
+    e_ref, u_ref = np.linalg.eigh(m3.hamiltonian_k(kpts, p_true))
+    v_ref = np.swapaxes(u_ref, 1, 2)
+
+    real_scipy_svd = scipy.linalg.svd
+    scipy_svd_calls: list[dict] = []
+
+    def _spy_scipy_svd(*args, **kwargs):
+        scipy_svd_calls.append(dict(kwargs))
+        return real_scipy_svd(*args, **kwargs)
+
+    monkeypatch.setattr(scipy.linalg, "svd", _spy_scipy_svd)
+
+    # Normal full-rank call succeeds on np.linalg.svd without hitting gesvd fallback
+    fit_primary = sr.fit_eigenpairs(m3, kpts, e_ref, v_ref)
+    assert fit_primary.converged is True
+    assert len(scipy_svd_calls) == 0
+
+    # (a) Full-rank fallback when np.linalg.svd fails to converge
+    np_svd_calls = 0
+
+    def _fail_np_svd(*args, **kwargs):
+        nonlocal np_svd_calls
+        np_svd_calls += 1
+        raise np.linalg.LinAlgError("SVD did not converge")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(np.linalg, "svd", _fail_np_svd)
+        fit_fb = sr.fit_eigenpairs(m3, kpts, e_ref, v_ref)
+
+    assert np_svd_calls == 1
+    assert len(scipy_svd_calls) == 1
+    assert scipy_svd_calls[0].get("lapack_driver") == "gesvd"
+    assert scipy_svd_calls[0].get("full_matrices") is False
+    assert fit_fb.converged is True
+    max_diff_full = max(abs(fit_fb.params[nm] - fit_primary.params[nm]) for nm in m3.param_names)
+    assert max_diff_full < 1e-12
+
+    # (b) Rank-deficient case: collinear + zero parameter columns (rank = P - 2)
+    P = len(m3.param_names)
+    n = m3.num_wann
+    T_def = np.zeros((len(m3._R), P, n, n), dtype=np.complex128)
+    r_i, p_i, m_i, q_i, v_i = m3._coo
+    np.add.at(T_def, (r_i, p_i, m_i, q_i), v_i)
+    T_def[:, -1] = 1.5 * T_def[:, 0]
+    T_def[:, -2] = 0.0
+    nz_d = np.nonzero(T_def)
+    def_model = dataclasses.replace(
+        m3,
+        _coo=(
+            nz_d[0].astype(np.int32),
+            nz_d[1].astype(np.int32),
+            nz_d[2].astype(np.int32),
+            nz_d[3].astype(np.int32),
+            T_def[nz_d],
+        ),
+    )
+    p_def = {nm: float(rng.normal(0.0, 0.25)) for nm in def_model.param_names}
+    e_def, u_def = np.linalg.eigh(def_model.hamiltonian_k(kpts, p_def))
+    v_def = np.swapaxes(u_def, 1, 2)
+
+    scipy_svd_calls.clear()
+    with warnings.catch_warnings(record=True) as w_primary:
+        warnings.simplefilter("always")
+        fit_def_primary = sr.fit_eigenpairs(def_model, kpts, e_def, v_def)
+    assert fit_def_primary.converged is False
+    assert len(scipy_svd_calls) == 0
+    assert any(issubclass(w.category, UserWarning) and f"rank {P - 2} < {P}" in str(w.message) for w in w_primary)
+
+    np_svd_calls = 0
+    with monkeypatch.context() as mp, warnings.catch_warnings(record=True) as w_fb:
+        warnings.simplefilter("always")
+        mp.setattr(np.linalg, "svd", _fail_np_svd)
+        fit_def_fb = sr.fit_eigenpairs(def_model, kpts, e_def, v_def)
+
+    assert np_svd_calls == 1
+    assert len(scipy_svd_calls) == 1
+    assert scipy_svd_calls[0].get("lapack_driver") == "gesvd"
+    assert scipy_svd_calls[0].get("full_matrices") is False
+    assert fit_def_fb.converged is False
+    assert any(issubclass(w.category, UserWarning) and f"rank {P - 2} < {P}" in str(w.message) for w in w_fb)
+    max_diff_def = max(abs(fit_def_fb.params[nm] - fit_def_primary.params[nm]) for nm in def_model.param_names)
+    assert max_diff_def < 1e-12
