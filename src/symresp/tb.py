@@ -18,7 +18,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from scipy import sparse
+from scipy import linalg as scipy_linalg, sparse
 import magnetictb as mtb
 from magnetictb import ExplicitPolynomialBasis, MagneticTBError, root_of_unity, symbol
 from pymatgen.core import Lattice
@@ -1224,7 +1224,7 @@ def fit_eigenpairs(model, kpoints_frac, ref_bands, ref_vectors, *, band_indices=
 
     R_acc = R_aug[:, :P]
     rhs_acc = R_aug[:, P]
-    U_s, s_vals, Vt_s = np.linalg.svd(R_acc, full_matrices=False)
+    U_s, s_vals, Vt_s = _svd_with_gesvd_fallback(R_acc, compute_uv=True)
     if len(s_vals) == 0 or s_vals[0] == 0.0:
         rank = 0
         x = np.zeros(P, dtype=np.float64)
@@ -1278,6 +1278,14 @@ def fit_eigenpairs(model, kpoints_frac, ref_bands, ref_vectors, *, band_indices=
                      weight_rms_error=float(np.sqrt((vec_sq_sum / n_active) / n)))
 
 
+def _svd_with_gesvd_fallback(mat: np.ndarray, *, compute_uv: bool = True):
+    """Run fast LAPACK gesdd via NumPy, falling back to QR-iteration gesvd on LinAlgError."""
+    try:
+        return np.linalg.svd(mat, full_matrices=False, compute_uv=compute_uv)
+    except np.linalg.LinAlgError:
+        return scipy_linalg.svd(mat, full_matrices=False, compute_uv=compute_uv, lapack_driver="gesvd")
+
+
 def _fourier_basis_rank(k_act: np.ndarray, R: np.ndarray) -> int:
     """Numerical column rank of F[ik, ir] = exp(2 pi i k_act[ik] . R[ir])."""
     nk_a, n_r = int(k_act.shape[0]), int(R.shape[0])
@@ -1285,7 +1293,7 @@ def _fourier_basis_rank(k_act: np.ndarray, R: np.ndarray) -> int:
         return nk_a
     if nk_a * n_r <= 500_000:
         F = np.exp(2j * np.pi * (k_act @ R.T))
-        s = np.linalg.svd(F, compute_uv=False)
+        s = _svd_with_gesvd_fallback(F, compute_uv=False)
     else:
         chunk = max(n_r, 500_000 // max(1, n_r))
         R_acc = np.zeros((0, n_r), dtype=np.complex128)
@@ -1293,7 +1301,7 @@ def _fourier_basis_rank(k_act: np.ndarray, R: np.ndarray) -> int:
             F_c = np.exp(2j * np.pi * (k_act[i0:i0 + chunk] @ R.T))
             blk = np.vstack((R_acc, F_c)) if R_acc.shape[0] else F_c
             R_acc = np.linalg.qr(blk, mode='r')[:min(blk.shape[0], n_r), :]
-        s = np.linalg.svd(R_acc, compute_uv=False)
+        s = _svd_with_gesvd_fallback(R_acc, compute_uv=False)
     if len(s) == 0 or s[0] == 0.0:
         return 0
     tol = np.finfo(np.float64).eps * max(nk_a, n_r) * s[0]

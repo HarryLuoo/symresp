@@ -11,6 +11,7 @@ import warnings
 
 import numpy as np
 import pytest
+import scipy.linalg
 import symresp as sr
 import symresp.tb as sr_tb
 
@@ -511,3 +512,167 @@ def test_fit_eigenpairs_streamed_qr_svd_overdetermined_rank_deficient_and_underd
     assert np.allclose([fit_dup.params[nm] for nm in big_model.param_names], x_ref_dup, atol=1e-11, rtol=1e-11)
     assert abs(fit_dup.weight_rms_error - unw_dup) <= 1e-12
     assert abs(unw_dup - w_rms_dup) > 1e-2  # proves unweighted residual in underdetermined regime too!
+
+
+def test_fit_eigenpairs_gesvd_fallback_on_svd_nonconvergence(monkeypatch):
+    """Fallback to scipy.linalg.svd(..., lapack_driver='gesvd') when np.linalg.svd raises LinAlgError."""
+    crystal, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(crystal, {"Ru": ["dxy"]}, max_shell=3)
+    rng = np.random.default_rng(20260415)
+    kpts = rng.uniform(-0.5, 0.5, (16, 3))
+    p_true = dict(RUO2_3SHELL_JX_PARAMS)
+    e_ref, u_ref = np.linalg.eigh(m3.hamiltonian_k(kpts, p_true))
+    v_ref = np.swapaxes(u_ref, 1, 2)
+
+    real_scipy_svd = scipy.linalg.svd
+    scipy_svd_calls: list[dict] = []
+
+    def _spy_scipy_svd(*args, **kwargs):
+        scipy_svd_calls.append({"shape": np.asarray(args[0]).shape, **kwargs})
+        return real_scipy_svd(*args, **kwargs)
+
+    monkeypatch.setattr(scipy.linalg, "svd", _spy_scipy_svd)
+
+    # Normal full-rank call succeeds on np.linalg.svd without hitting gesvd fallback
+    fit_primary = sr.fit_eigenpairs(m3, kpts, e_ref, v_ref)
+    assert fit_primary.converged is True
+    assert len(scipy_svd_calls) == 0
+
+    # (a) Full-rank fallback when np.linalg.svd fails to converge
+    np_svd_calls = 0
+
+    def _fail_np_svd(*args, **kwargs):
+        nonlocal np_svd_calls
+        np_svd_calls += 1
+        raise np.linalg.LinAlgError("SVD did not converge")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(np.linalg, "svd", _fail_np_svd)
+        fit_fb = sr.fit_eigenpairs(m3, kpts, e_ref, v_ref)
+
+    assert np_svd_calls == 1
+    assert len(scipy_svd_calls) == 1
+    assert scipy_svd_calls[0].get("lapack_driver") == "gesvd"
+    assert scipy_svd_calls[0].get("full_matrices") is False
+    assert fit_fb.converged is True
+    max_diff_full = max(abs(fit_fb.params[nm] - fit_primary.params[nm]) for nm in m3.param_names)
+    assert max_diff_full < 1e-12
+
+    # (b) Rank-deficient case: collinear + zero parameter columns (rank = P - 2)
+    P = len(m3.param_names)
+    n = m3.num_wann
+    T_def = np.zeros((len(m3._R), P, n, n), dtype=np.complex128)
+    r_i, p_i, m_i, q_i, v_i = m3._coo
+    np.add.at(T_def, (r_i, p_i, m_i, q_i), v_i)
+    T_def[:, -1] = 1.5 * T_def[:, 0]
+    T_def[:, -2] = 0.0
+    nz_d = np.nonzero(T_def)
+    def_model = dataclasses.replace(
+        m3,
+        _coo=(
+            nz_d[0].astype(np.int32),
+            nz_d[1].astype(np.int32),
+            nz_d[2].astype(np.int32),
+            nz_d[3].astype(np.int32),
+            T_def[nz_d],
+        ),
+    )
+    p_def = {nm: float(rng.normal(0.0, 0.25)) for nm in def_model.param_names}
+    e_def, u_def = np.linalg.eigh(def_model.hamiltonian_k(kpts, p_def))
+    v_def = np.swapaxes(u_def, 1, 2)
+
+    scipy_svd_calls.clear()
+    with warnings.catch_warnings(record=True) as w_primary:
+        warnings.simplefilter("always")
+        fit_def_primary = sr.fit_eigenpairs(def_model, kpts, e_def, v_def)
+    assert fit_def_primary.converged is False
+    assert len(scipy_svd_calls) == 0
+    assert any(issubclass(w.category, UserWarning) and f"rank {P - 2} < {P}" in str(w.message) for w in w_primary)
+
+    np_svd_calls = 0
+    with monkeypatch.context() as mp, warnings.catch_warnings(record=True) as w_fb:
+        warnings.simplefilter("always")
+        mp.setattr(np.linalg, "svd", _fail_np_svd)
+        fit_def_fb = sr.fit_eigenpairs(def_model, kpts, e_def, v_def)
+
+    assert np_svd_calls == 1
+    assert len(scipy_svd_calls) == 1
+    assert scipy_svd_calls[0].get("lapack_driver") == "gesvd"
+    assert scipy_svd_calls[0].get("full_matrices") is False
+    assert fit_def_fb.converged is False
+    assert any(issubclass(w.category, UserWarning) and f"rank {P - 2} < {P}" in str(w.message) for w in w_fb)
+    max_diff_def = max(abs(fit_def_fb.params[nm] - fit_def_primary.params[nm]) for nm in def_model.param_names)
+    assert max_diff_def < 1e-12
+
+    # (c) Noisy non-exact fit (band_rms > 1e-6) with nk_act >= n_R: exercises both R_acc and _fourier_basis_rank
+    n_R = len(m3._R)
+    assert len(kpts) >= n_R
+    e_noisy = np.sort(e_ref + rng.normal(0.0, 0.05, size=e_ref.shape), axis=1)
+
+    scipy_svd_calls.clear()
+    with warnings.catch_warnings(record=True) as w_noisy_primary:
+        warnings.simplefilter("always")
+        fit_noisy_primary = sr.fit_eigenpairs(m3, kpts, e_noisy, v_ref)
+    assert fit_noisy_primary.converged is True
+    assert fit_noisy_primary.rms_error > 1e-6
+    assert len(w_noisy_primary) == 0
+    assert len(scipy_svd_calls) == 0
+
+    np_svd_calls = 0
+    with monkeypatch.context() as mp, warnings.catch_warnings(record=True) as w_noisy_fb:
+        warnings.simplefilter("always")
+        mp.setattr(np.linalg, "svd", _fail_np_svd)
+        fit_noisy_fb = sr.fit_eigenpairs(m3, kpts, e_noisy, v_ref)
+
+    assert np_svd_calls == 2
+    assert len(scipy_svd_calls) == 2
+    assert scipy_svd_calls[0]["shape"] == (P, P)
+    assert scipy_svd_calls[0].get("compute_uv") is True
+    assert scipy_svd_calls[0].get("full_matrices") is False
+    assert scipy_svd_calls[0].get("lapack_driver") == "gesvd"
+    assert scipy_svd_calls[1]["shape"] == (len(kpts), n_R)
+    assert scipy_svd_calls[1].get("compute_uv") is False
+    assert scipy_svd_calls[1].get("full_matrices") is False
+    assert scipy_svd_calls[1].get("lapack_driver") == "gesvd"
+    assert fit_noisy_fb.converged is True
+    assert fit_noisy_fb.rms_error > 1e-6
+    assert len(w_noisy_fb) == 0
+    max_diff_noisy = max(abs(fit_noisy_fb.params[nm] - fit_noisy_primary.params[nm]) for nm in m3.param_names)
+    assert max_diff_noisy < 1e-12
+    assert abs(fit_noisy_fb.rms_error - fit_noisy_primary.rms_error) < 1e-12
+
+    # (d) Rectangular underdetermined (M_total < P): 1 k-point, 1 active band -> R_acc has shape (2*n, P) = (8, 14)
+    k_under = kpts[:1]
+    e_under = e_ref[:1]
+    v_under = v_ref[:1]
+    w_under = np.zeros((1, n), dtype=np.float64)
+    w_under[0, 0] = 1.0
+    m_under = 2 * n
+    assert m_under < P
+
+    scipy_svd_calls.clear()
+    with warnings.catch_warnings(record=True) as w_under_primary:
+        warnings.simplefilter("always")
+        fit_under_primary = sr.fit_eigenpairs(m3, k_under, e_under, v_under, weights=w_under)
+    assert fit_under_primary.converged is False
+    assert len(scipy_svd_calls) == 0
+    msgs_under_primary = [str(w.message) for w in w_under_primary if issubclass(w.category, UserWarning)]
+    assert any(f"< {P} parameters" in m for m in msgs_under_primary)
+
+    np_svd_calls = 0
+    with monkeypatch.context() as mp, warnings.catch_warnings(record=True) as w_under_fb:
+        warnings.simplefilter("always")
+        mp.setattr(np.linalg, "svd", _fail_np_svd)
+        fit_under_fb = sr.fit_eigenpairs(m3, k_under, e_under, v_under, weights=w_under)
+
+    assert np_svd_calls == 1
+    assert len(scipy_svd_calls) == 1
+    assert scipy_svd_calls[0]["shape"] == (m_under, P)
+    assert scipy_svd_calls[0].get("compute_uv") is True
+    assert scipy_svd_calls[0].get("full_matrices") is False
+    assert scipy_svd_calls[0].get("lapack_driver") == "gesvd"
+    assert fit_under_fb.converged is False
+    msgs_under_fb = [str(w.message) for w in w_under_fb if issubclass(w.category, UserWarning)]
+    assert msgs_under_fb == msgs_under_primary
+    max_diff_under = max(abs(fit_under_fb.params[nm] - fit_under_primary.params[nm]) for nm in m3.param_names)
+    assert max_diff_under < 1e-12
