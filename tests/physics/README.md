@@ -6,7 +6,7 @@ Run: `PYTHONPATH=src pytest tests/physics` (about 10 s).
 
 | Law / Test | Equation / Principle | Observables Covered | Model | Tolerance | What It Cannot See |
 |---|---|---|---|---|---|
-| **A** `test_sum_over_states.py` — *exact identity* | *(placeholder, Wave 2)* explicit sum over states, written blind to the package | all 18 | generic 4-band | — | — |
+| **A** `test_sum_over_states.py` — *exact identity* | explicit sum over states (`oracles.py`, blind to `symresp`): Fermi–Dirac, Gaussian, `tau_fs` scaling | all 18 | generic 4-band, triclinic, off-centre, [H, σ] ≠ 0 | 1e-11 | external position-matrix terms (`AA`–`SHR`), degenerate bands, 2D scaling, symmetry projection |
 | **B** gauge, `test_gauge_and_PT.py` — *exact identity* | H → U†HU, A → U†AU + iU†∂U, with U(k) of finite range | all 18; `qiao`, `ryoo` for `shc`, `spin_drude` | generic 4-band, triclinic, off-centre, [H, σ] ≠ 0 | 1e-12 | overall prefactors and signs |
 | **B** parity — *exact identity* | T → ± T under P and T, against hand-written physical parities | all 18, 6 Kubo–Středa, `polarization` constraint | same | 1e-12 | prefactors; errors with the right parity |
 | **B** home cells — *exact identity* | τₘ → τₘ + Nₘ relabels cells; off-site S(R) follows | all 18, 6 Kubo–Středa | same | 1e-12 | prefactors |
