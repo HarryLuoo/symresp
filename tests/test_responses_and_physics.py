@@ -764,3 +764,565 @@ def test_historical_physics_spot_checks_qwz_bhz_ruo2_kubo_and_2d_slab_unwrapping
     cfg_2d_strict = dict(cfg_2d_floor, symmetry_abs_tol=0.1)
     with pytest.raises(ValueError, match="breaks the magnetic point group"):
         sr_resp._finish(m_v25, raw_bcd, {"bcd": None}, ("bcd",), cfg_2d_strict, raw_available=True)
+
+
+def test_zero_weight_skip_parity_all_modes_and_options(monkeypatch):
+    """Zero-weight tile/k/cluster skipping matches unskipped evaluation across all 18 observables & 4 broadening modes."""
+    cr_x, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(cr_x, {"Ru": ["dxy"]}, max_shell=3)
+    p3 = dict(RUO2_3SHELL_JX_PARAMS)
+    all_obs = sr.ALL_OBSERVABLES
+
+    def _run_pair(model, params, obs, **kw):
+        with warnings.catch_warnings(record=True) as w_skip:
+            warnings.simplefilter("always")
+            r_skip = sr.compute_responses(model, params, obs, **kw)
+        with monkeypatch.context() as mp:
+            mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+            with warnings.catch_warnings(record=True) as w_ref:
+                warnings.simplefilter("always")
+                r_ref = sr.compute_responses(model, params, obs, **kw)
+        for o in obs:
+            assert np.allclose(r_skip.values[o], r_ref.values[o], rtol=1e-14, atol=1e-15), (
+                f"mismatch on {o} with {kw}: max diff={float(np.max(np.abs(r_skip.values[o] - r_ref.values[o]))):.3e}"
+            )
+            v_s, v_r = r_skip.symmetry_violations[o], r_ref.symmetry_violations[o]
+            assert (v_s is None and v_r is None) or (v_s is not None and v_r is not None and abs(v_s - v_r) < 1e-14)
+        assert sorted(str(w.message) for w in w_skip) == sorted(str(w.message) for w in w_ref)
+        return r_skip, r_ref
+
+    # 1) All 4 broadening modes (Fermi-Dirac, Gaussian, Hermite & Legendre convolution, T=eta=0 dE grid)
+    #    on disjoint/edge Fermi energies, both full grid and irreducible wedge
+    modes = [
+        dict(efermi=np.array([-1.35, 0.0, 1.95]), temp_k=77.0, eta_ev=0.0),
+        dict(efermi=np.array([-1.35, 0.0, 1.95]), temp_k=0.0, eta_ev=0.01),
+        dict(efermi=np.array([-1.35, 0.0, 1.95]), temp_k=77.0, eta_ev=0.003),   # eta <= kT (Gauss-Hermite)
+        dict(efermi=np.array([-1.35, 0.0, 1.95]), temp_k=30.0, eta_ev=0.01),    # eta > kT (Gauss-Legendre)
+        dict(efermi=np.linspace(-1.4, -1.2, 5), temp_k=0.0, eta_ev=0.0),        # uniform dE grid
+    ]
+    for mkw in modes:
+        for irred in (False, True):
+            _run_pair(m3, p3, all_obs, nk=(6, 6, 6), kshift=(0.0, 0.0, 0.0), use_irred_kpt=irred, **mkw)
+
+    # Also verify exact Davis-Kahan scale parity via _run_wannierberri on a degenerate-cluster-straddling mesh
+    cfg_sc = sr_resp._validate(
+        m3, p3, all_obs, np.array([-1.35, 0.0, 1.95]), (6, 6, 6), (0.0, 0.0, 0.0),
+        77.0, 0.0, 1.0, 1e-3, "auto", False, False, False, "simple", 1e-6, 1e-9,
+    )
+    base_sc = sr_ne.base_observables(cfg_sc["names"])
+    raw_skip, sc_skip = sr_resp._run_wannierberri(m3, base_sc, cfg_sc)
+    with monkeypatch.context() as mp:
+        mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+        raw_ref, sc_ref = sr_resp._run_wannierberri(m3, base_sc, cfg_sc)
+    for b in base_sc:
+        assert np.allclose(raw_skip[b], raw_ref[b], rtol=1e-14, atol=1e-15)
+        assert np.allclose(sc_skip[b], sc_ref[b], rtol=1e-14, atol=1e-15)
+
+    # 2) two_d=True parity
+    cr_2d = sr.prepare_crystal(VAC_MOS2_V10)
+    m_2d = sr.build_model(cr_2d, {"Mo": ["s"], "S": ["s"]}, max_shell=2)
+    p_2d = {nm: float(v) for nm, v in zip(m_2d.param_names, np.linspace(0.05, 0.22, len(m_2d.param_names)))}
+    E_2d = m_2d.bands(sr_ne.mesh((6, 6, 1), (0.0, 0.0, 0.0)), p_2d)
+    ef_2d = np.array([float(E_2d.min() - 0.5), float(np.median(E_2d)), float(E_2d.max() + 0.5)])
+    _run_pair(m_2d, p_2d, ("dos", "drude", "bcd", "gme_orb", "quantum_metric"),
+              efermi=ef_2d, nk=(6, 6, 1), temp_k=77.0, two_d=True)
+
+    # 3) external_terms=True parity on a multi-band WannierModel with AA, BB, CC, FF
+    L_box = np.eye(3) * 3.5
+    cr_p1 = sr.prepare_crystal_from_arrays(L_box, [[0.0, 0.0, 0.0]], ["Fe"], [[0.2, 0.3, 0.9]])
+    H_ext = {
+        (0, 0, 0): np.diag([-1.2, 1.2]).astype(np.complex128),
+        (1, 0, 0): np.array([[0.3, 0.05], [0.05, -0.3]], dtype=np.complex128),
+        (-1, 0, 0): np.array([[0.3, 0.05], [0.05, -0.3]], dtype=np.complex128),
+        (0, 1, 0): np.array([[0.1, 0.04j], [-0.04j, -0.1]], dtype=np.complex128),
+        (0, -1, 0): np.array([[0.1, 0.04j], [-0.04j, -0.1]], dtype=np.complex128),
+    }
+    nR_e = len(H_ext)
+    AA_e = np.zeros((nR_e, 2, 2, 3), dtype=np.complex128)
+    AA_e[0, 0, 1, 0] = 0.25 + 0.1j
+    AA_e[0, 1, 0, 0] = 0.25 - 0.1j
+    BB_e = np.zeros((nR_e, 2, 2, 3), dtype=np.complex128)
+    BB_e[0, 0, 1, 1] = 0.15
+    BB_e[0, 1, 0, 1] = 0.15
+    CC_e = np.zeros((nR_e, 2, 2, 3), dtype=np.complex128)
+    CC_e[0, 0, 0, 2] = 0.12
+    CC_e[0, 1, 1, 2] = -0.12
+    FF_e = np.zeros((nR_e, 2, 2, 3, 3), dtype=np.complex128)
+    FF_e[0, 0, 0, 0, 0] = 0.3
+    FF_e[0, 1, 1, 1, 1] = 0.2
+    wm_ext = sr.WannierModel(
+        make_wb_system(
+            L_box, np.zeros((2, 3)), H_ext,
+            extra={"AA": AA_e, "BB": BB_e, "CC": CC_e, "FF": FF_e},
+            internal_only=False,
+        ),
+        cr_p1,
+        spin_order="interlaced",
+    )
+    _run_pair(
+        wm_ext, None,
+        ("dos", "drude", "bcd", "gme_orb", "meeo_orb", "meeo_spin", "quantum_metric", "lfahe_spin", "morb"),
+        efermi=np.array([-1.2, 0.0, 1.2]), nk=(4, 4, 4), temp_k=77.0, external_terms=True, symmetry="raw",
+    )
+
+
+def test_zero_weight_empty_tile_skips_formulas_and_drains_hotspot_pending(monkeypatch):
+    """On gapped/empty tiles, WannierBerri formulas are not constructed and _HotspotTracker.pending drains cleanly."""
+    cr_x, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(cr_x, {"Ru": ["dxy"]}, max_shell=3)
+    p3 = dict(RUO2_3SHELL_JX_PARAMS)
+    E_max = float(m3.bands(sr_ne.mesh((6, 6, 6), (0.0, 0.0, 0.0)), p3).max())
+    ef_gap = E_max + 2.0  # > 2 eV above top band -> empty on every tile for 77 K, eta=5 meV, and dE=0.05
+
+    hot_instances: list[sr_resp._HotspotTracker] = []
+    orig_hot_init = sr_resp._HotspotTracker.__init__
+
+    def _spy_hot_init(self, *args, **kwargs):
+        orig_hot_init(self, *args, **kwargs)
+        hot_instances.append(self)
+
+    monkeypatch.setattr(sr_resp._HotspotTracker, "__init__", _spy_hot_init)
+
+    with sr_wb.wb_context():
+        from wannierberri.formula import covariant as frml
+        from wannierberri.formula.formula import FormulaProduct
+
+        counts = {"VelVel": 0, "VelOmega": 0, "OmegaS": 0, "FormulaProduct": 0, "QuantumMetric_ab": 0}
+        for cname, cls in (
+            ("VelVel", frml.VelVel),
+            ("VelOmega", frml.VelOmega),
+            ("OmegaS", frml.OmegaS),
+            ("FormulaProduct", FormulaProduct),
+            ("QuantumMetric_ab", frml.QuantumMetric_ab),
+        ):
+            orig_init = cls.__init__
+
+            def _make_spy(name, fn):
+                def _spy(self, *args, **kwargs):
+                    counts[name] += 1
+                    return fn(self, *args, **kwargs)
+                return _spy
+
+            monkeypatch.setattr(cls, "__init__", _make_spy(cname, orig_init))
+
+        # 1) Pure Fermi-surface observables in gap across 3 broadening regimes -> 0 formula constructions!
+        surf_obs = ("dos", "drude", "bcd", "gme_orb", "meeo_orb", "meeo_spin", "quantum_metric")
+        for mkw in (
+            dict(efermi=ef_gap, temp_k=77.0, eta_ev=0.0),
+            dict(efermi=ef_gap, temp_k=0.0, eta_ev=0.005),
+            dict(efermi=np.array([ef_gap, ef_gap + 0.05, ef_gap + 0.10]), temp_k=0.0, eta_ev=0.0),
+        ):
+            for irred in (False, True):
+                res = sr.compute_responses(m3, p3, surf_obs, nk=(8, 8, 8), use_irred_kpt=irred, **mkw)
+                for o in surf_obs:
+                    assert np.array_equal(res.values[o], np.zeros_like(res.values[o]))
+        assert all(v == 0 for v in counts.values()), counts
+        assert hot_instances and all(len(h.pending) == 0 for h in hot_instances)
+
+        # 2) Hybrid lfahe_spin (= meeo_spin + lfahe_spin_fsea) in gap:
+        #    meeo_spin skips OmegaS completely while lfahe_spin_fsea evaluates & hotspot pending drains cleanly!
+        for irred in (False, True):
+            r_hyb = sr.compute_responses(
+                m3, p3, ("meeo_spin", "lfahe_spin", "lfahe_spin_fsea"),
+                efermi=ef_gap, nk=(6, 6, 6), temp_k=77.0, use_irred_kpt=irred,
+            )
+            assert np.array_equal(r_hyb.values["meeo_spin"], np.zeros_like(r_hyb.values["meeo_spin"]))
+            assert np.allclose(r_hyb.values["lfahe_spin"], r_hyb.values["lfahe_spin_fsea"], rtol=0.0, atol=1e-15)
+        assert counts["OmegaS"] == 0
+        assert all(len(h.pending) == 0 for h in hot_instances)
+
+        # 3) Partially active multi-tile mesh (near band top): some tiles skipped (< total tiles)
+        ef_edge = E_max - 0.02
+        counts["VelOmega"] = 0
+        counts["FormulaProduct"] = 0
+        nk_multi = (16, 16, 16)
+        nk_div, _ = sr_resp._tile_grid(nk_multi, m3.num_wann, False)
+        n_tiles = int(np.prod(nk_div))
+        assert n_tiles > 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            r_edge = sr.compute_responses(
+                m3, p3, ("bcd", "gme_orb"), efermi=ef_edge, nk=nk_multi, temp_k=0.0, eta_ev=0.005,
+            )
+        assert 0 < counts["VelOmega"] < n_tiles, (counts["VelOmega"], n_tiles)
+        # VelOmega subclasses FormulaProduct, so FormulaProduct counts both VelOmega and VelMorbExact
+        assert counts["FormulaProduct"] == 2 * counts["VelOmega"] < 2 * n_tiles, (counts, n_tiles)
+        assert float(np.max(np.abs(r_edge.values["gme_orb"]))) >= 0.0
+        assert all(len(h.pending) == 0 for h in hot_instances)
+
+
+def test_zero_weight_surface_step_tracker_and_hotspot_warnings_unchanged(monkeypatch):
+    """_SurfaceStepTracker max_step_ev & warnings and _hotspot_warnings stay identical even when w-tiles skip."""
+    cr_x, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(cr_x, {"Ru": ["dxy"]}, max_shell=3)
+    p3 = dict(RUO2_3SHELL_JX_PARAMS)
+    E_max = float(m3.bands(sr_ne.mesh((6, 6, 6), (0.5, 0.5, 0.5)), p3).max())
+
+    # Choose efermi slightly above E_max (outside 12 * eta_ev = 0.06 eV -> ALL tiles skip w!)
+    # yet within 2 * step_c on coarse nk=(6, 6, 6) -> _SurfaceStepTracker MUST still observe & warn identically!
+    ef_near = E_max + 0.15
+    trackers: list[sr_resp._SurfaceStepTracker] = []
+    orig_st_init = sr_resp._SurfaceStepTracker.__init__
+
+    def _spy_st_init(self, *args, **kwargs):
+        orig_st_init(self, *args, **kwargs)
+        trackers.append(self)
+
+    monkeypatch.setattr(sr_resp._SurfaceStepTracker, "__init__", _spy_st_init)
+
+    with warnings.catch_warnings(record=True) as w_skip:
+        warnings.simplefilter("always")
+        sr.compute_responses(
+            m3, p3, ("drude", "gme_orb"), efermi=ef_near, nk=(6, 6, 6), kshift=(0.5, 0.5, 0.5),
+            temp_k=0.0, eta_ev=0.005,
+        )
+    st_skip = trackers[-1]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+        with warnings.catch_warnings(record=True) as w_ref:
+            warnings.simplefilter("always")
+            sr.compute_responses(
+                m3, p3, ("drude", "gme_orb"), efermi=ef_near, nk=(6, 6, 6), kshift=(0.5, 0.5, 0.5),
+                temp_k=0.0, eta_ev=0.005,
+            )
+    st_ref = trackers[-1]
+
+    assert st_ref.max_step_ev > 0.0
+    assert st_skip.max_step_ev == st_ref.max_step_ev
+    assert sorted(str(w.message) for w in w_skip) == sorted(str(w.message) for w in w_ref)
+    assert any("effective broadening" in str(w.message) for w in w_skip)
+
+    # Hotspot warnings on a narrow pocket + hybrid lfahe_spin match identically before/after skipping
+    ef_pocket = E_max - 0.05
+    with warnings.catch_warnings(record=True) as w_hot_skip:
+        warnings.simplefilter("always")
+        sr.compute_responses(
+            m3, p3, ("drude", "lfahe_spin"), efermi=ef_pocket, nk=(6, 6, 6), kshift=(0.5, 0.5, 0.5),
+            temp_k=20.0,
+        )
+    with monkeypatch.context() as mp:
+        mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+        with warnings.catch_warnings(record=True) as w_hot_ref:
+            warnings.simplefilter("always")
+            sr.compute_responses(
+                m3, p3, ("drude", "lfahe_spin"), efermi=ef_pocket, nk=(6, 6, 6), kshift=(0.5, 0.5, 0.5),
+                temp_k=20.0,
+            )
+    assert sorted(str(w.message) for w in w_hot_skip) == sorted(str(w.message) for w in w_hot_ref)
+    assert any("hotspot" in str(w.message).lower() for w in w_hot_skip)
+
+
+def test_zero_weight_multitile_empty_tile_parity_and_scale_preservation(monkeypatch):
+    """Multi-tile (nk_div > 1) mixed active/empty tiles preserve tensor parity, Davis-Kahan scale, and irred parity."""
+    cr_x, _ = make_ruo2_crystal_and_roig_params("x")
+    m3 = sr.build_model(cr_x, {"Ru": ["dxy"]}, max_shell=3)
+    p3 = dict(RUO2_3SHELL_JX_PARAMS)
+    obs = (
+        "dos", "drude", "spin_drude", "bcd", "gme_orb",
+        "gme_spin", "meeo_orb", "meeo_spin", "quantum_metric", "lfahe_spin",
+    )
+
+    hot_instances: list[sr_resp._HotspotTracker] = []
+    orig_hot_init = sr_resp._HotspotTracker.__init__
+
+    def _spy_hot_init(self, *args, **kwargs):
+        orig_hot_init(self, *args, **kwargs)
+        hot_instances.append(self)
+
+    monkeypatch.setattr(sr_resp._HotspotTracker, "__init__", _spy_hot_init)
+
+    nk_multi = (16, 16, 16)
+    nk_div, _ = sr_resp._tile_grid(nk_multi, m3.num_wann, False)
+    assert np.all(nk_div > 1)
+    n_tiles = int(np.prod(nk_div))
+
+    with sr_wb.wb_context():
+        from wannierberri.formula import covariant as frml
+
+        orig_vv_init = frml.VelVel.__init__
+        vv_count = [0]
+
+        def _spy_vv(self, *args, **kwargs):
+            vv_count[0] += 1
+            return orig_vv_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(frml.VelVel, "__init__", _spy_vv)
+
+        # 1) Full-grid multi-tile (use_irred_kpt=False, symmetry="raw"):
+        #    Asymmetric kshift makes all 10 base observables (including P-odd ones) strictly non-zero on the pocket.
+        kshift_raw = (0.13, 0.27, 0.05)
+        E_max_raw = float(m3.bands(sr_ne.mesh(nk_multi, kshift_raw), p3).max())
+        ef_raw = np.array([E_max_raw - 0.02, E_max_raw + 1.0])
+
+        cfg_raw = sr_resp._validate(
+            m3, p3, obs, ef_raw, nk_multi, kshift_raw,
+            0.0, 0.005, 1.0, 1e-6, "raw", False, False, False, "simple", 1e-6, 1e-9,
+        )
+        base_raw = sr_ne.base_observables(cfg_raw["names"])
+        vv_count[0] = 0
+        raw_skip, sc_skip = sr_resp._run_wannierberri(m3, base_raw, cfg_raw)
+        active_raw_tiles = vv_count[0]
+        assert 0 < active_raw_tiles < n_tiles, (active_raw_tiles, n_tiles)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+            vv_count[0] = 0
+            raw_ref, sc_ref = sr_resp._run_wannierberri(m3, base_raw, cfg_raw)
+            assert vv_count[0] == n_tiles
+
+        for b in base_raw:
+            assert float(np.max(np.abs(raw_skip[b][0]))) > 0.0, f"{b} unexpectedly zero on pocket"
+            assert np.allclose(raw_skip[b], raw_ref[b], rtol=1e-14, atol=1e-15), f"raw mismatch on {b}"
+            # Critical: returning scale=None on an empty tile wipes out the summed scale via ScaledEnergyResult.__add__!
+            assert sc_skip[b] is not None, f"Davis-Kahan scale lost (None) on multi-tile empty-tile run for {b}"
+            assert sc_ref[b] is not None
+            assert float(sc_skip[b][0]) > 0.0, f"Davis-Kahan scale unexpectedly zero for {b}"
+            assert np.allclose(sc_skip[b], sc_ref[b], rtol=1e-14, atol=1e-15), f"scale mismatch on {b}"
+
+        # End-to-end compute_responses parity (values, violations, warnings, hotspot pending drain) on symmetry="raw"
+        with warnings.catch_warnings(record=True) as w_raw_skip:
+            warnings.simplefilter("always")
+            r_raw_skip = sr.compute_responses(
+                m3, p3, obs, efermi=ef_raw, nk=nk_multi, kshift=kshift_raw,
+                temp_k=0.0, eta_ev=0.005, symmetry="raw", use_irred_kpt=False,
+            )
+        with monkeypatch.context() as mp:
+            mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+            with warnings.catch_warnings(record=True) as w_raw_ref:
+                warnings.simplefilter("always")
+                r_raw_ref = sr.compute_responses(
+                    m3, p3, obs, efermi=ef_raw, nk=nk_multi, kshift=kshift_raw,
+                    temp_k=0.0, eta_ev=0.005, symmetry="raw", use_irred_kpt=False,
+                )
+        for o in obs:
+            assert np.allclose(r_raw_skip.values[o], r_raw_ref.values[o], rtol=1e-14, atol=1e-15)
+            v_s, v_r = r_raw_skip.symmetry_violations[o], r_raw_ref.symmetry_violations[o]
+            assert v_s is not None and v_r is not None and abs(v_s - v_r) < 1e-14
+        assert sorted(str(w.message) for w in w_raw_skip) == sorted(str(w.message) for w in w_raw_ref)
+
+        # 2) Irreducible-wedge multi-tile (use_irred_kpt=True):
+        #    (a) nk=(16, 16, 16) with nk_div=(2, 2, 2) across all 10 observables
+        E_max_0 = float(m3.bands(sr_ne.mesh(nk_multi, (0.0, 0.0, 0.0)), p3).max())
+        ef_0 = np.array([E_max_0 - 0.02, E_max_0 + 1.0])
+        vv_count[0] = 0
+        with warnings.catch_warnings(record=True) as w_irr_skip:
+            warnings.simplefilter("always")
+            r_irr_skip = sr.compute_responses(
+                m3, p3, obs, efermi=ef_0, nk=nk_multi, temp_k=0.0, eta_ev=0.005, use_irred_kpt=True,
+            )
+        active_irr_16 = vv_count[0]
+        with monkeypatch.context() as mp:
+            mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+            vv_count[0] = 0
+            with warnings.catch_warnings(record=True) as w_irr_ref:
+                warnings.simplefilter("always")
+                r_irr_ref = sr.compute_responses(
+                    m3, p3, obs, efermi=ef_0, nk=nk_multi, temp_k=0.0, eta_ev=0.005, use_irred_kpt=True,
+                )
+            total_irr_16 = vv_count[0]
+        assert 0 < active_irr_16 < total_irr_16, (active_irr_16, total_irr_16)
+        assert float(np.max(np.abs(r_irr_skip.values["drude"][0]))) > 0.0
+        for o in obs:
+            assert np.allclose(r_irr_skip.values[o], r_irr_ref.values[o], rtol=1e-14, atol=1e-15)
+            assert r_irr_skip.symmetry_violations[o] is None and r_irr_ref.symmetry_violations[o] is None
+        assert sorted(str(w.message) for w in w_irr_skip) == sorted(str(w.message) for w in w_irr_ref)
+
+        #    (b) nk=(12, 12, 12) where nk_div=(4, 1, 1) reduces to 3 irred tiles (mult > 1) with an empty tile
+        nk_12 = (12, 12, 12)
+        E_max_12 = float(m3.bands(sr_ne.mesh(nk_12, (0.0, 0.0, 0.0)), p3).max())
+        ef_12 = np.array([E_max_12 - 0.02, E_max_12 + 1.0])
+        vv_count[0] = 0
+        with warnings.catch_warnings(record=True) as w_12_skip:
+            warnings.simplefilter("always")
+            r_12_skip = sr.compute_responses(
+                m3, p3, ("drude", "lfahe_spin"), efermi=ef_12, nk=nk_12,
+                temp_k=0.0, eta_ev=0.005, use_irred_kpt=True,
+            )
+        active_irr_12 = vv_count[0]
+        with monkeypatch.context() as mp:
+            mp.setattr(sr_resp, "_surface_weight_halfwidth", lambda *a, **k: math.inf)
+            vv_count[0] = 0
+            with warnings.catch_warnings(record=True) as w_12_ref:
+                warnings.simplefilter("always")
+                r_12_ref = sr.compute_responses(
+                    m3, p3, ("drude", "lfahe_spin"), efermi=ef_12, nk=nk_12,
+                    temp_k=0.0, eta_ev=0.005, use_irred_kpt=True,
+                )
+            total_irr_12 = vv_count[0]
+        nk_div_12, _ = sr_resp._tile_grid(nk_12, m3.num_wann, False)
+        assert 0 < active_irr_12 < total_irr_12 < int(np.prod(nk_div_12))
+        for o in ("drude", "lfahe_spin"):
+            assert np.allclose(r_12_skip.values[o], r_12_ref.values[o], rtol=1e-14, atol=1e-15)
+        assert sorted(str(w.message) for w in w_12_skip) == sorted(str(w.message) for w in w_12_ref)
+        assert hot_instances and all(len(h.pending) == 0 for h in hot_instances)
+
+
+def test_cluster_scale_k_w_keys_independent_scalar_reference():
+    """Direct non-self-referential check of refactored `_cluster_scale_k` on all 8 Fermi-surface keys."""
+    w_keys = ("velvel", "velmorb", "omegamorb", "velspin", "spinvelvel", "velomega", "omegaspin", "qm_band")
+    assert set(w_keys) == set(sr_resp._W_SCALE_KEYS)
+
+    rng = np.random.default_rng(20260416)
+    nb, nE = 5, 4
+    E = np.array([-1.7, -0.45, 0.12, 0.88, 2.35], dtype=np.float64)
+
+    # Distinct, non-symmetric matrix entries so any row/col transpose or act-indexing bug fails loudly
+    v2 = rng.uniform(0.2, 2.5, (nb, nb))
+    s2 = rng.uniform(0.1, 1.8, (nb, nb))
+    j2 = rng.uniform(0.3, 2.1, (nb, nb))
+    d2 = rng.uniform(0.05, 1.4, (nb, nb))
+    dvr_norm = rng.uniform(0.05, 1.2, (nb, nb))
+    dcross = rng.uniform(0.1, 2.0, (nb, nb))
+    kap = rng.uniform(1.1, 5.0, (nb, nb))
+    np.fill_diagonal(d2, 0.0)
+    np.fill_diagonal(dvr_norm, 0.0)
+    np.fill_diagonal(dcross, 0.0)
+    np.fill_diagonal(kap, 1.0)
+
+    A = rng.normal(size=(nb, nb, 3)) + 1j * rng.normal(size=(nb, nb, 3))
+    a_row = np.sqrt((A.real ** 2 + A.imag ** 2).sum(axis=(1, 2)))
+    rotAA = rng.normal(size=(nb, nb, 3)) + 1j * rng.normal(size=(nb, nb, 3))
+    F_mat = rng.normal(size=(nb, nb, 3, 3)) + 1j * rng.normal(size=(nb, nb, 3, 3))
+
+    def _ref_scalar_w(key, E_arr, cl, w_arr, d2_m, dvr_m, dc_m, kap_m, v2_m, s2_m, j2_m, A_m, a_r, rot_m, F_m, ext):
+        """Explicit unrefactored cluster-by-cluster scalar reference matching `main` (no act-slicing, no skipping)."""
+        out = np.zeros(w_arr.shape[1], dtype=np.float64)
+        for ic, (a, b) in enumerate(cl):
+            w_abs = np.abs(w_arr[ic])
+            if key == "velvel":
+                val = sum(float(v2_m[m, n]) for m in range(a, b) for n in range(a, b))
+            elif key == "velspin":
+                vv = sum(float(v2_m[m, n]) for m in range(a, b) for n in range(a, b))
+                ss = sum(float(s2_m[m, n]) for m in range(a, b) for n in range(a, b))
+                val = math.sqrt(vv * ss)
+            elif key == "spinvelvel":
+                jj = sum(float(j2_m[m, n]) for m in range(a, b) for n in range(a, b))
+                vv = sum(float(v2_m[m, n]) for m in range(a, b) for n in range(a, b))
+                val = math.sqrt(jj * vv)
+            elif key == "velomega":
+                b_om = sum(float(dc_m[m, l] * kap_m[m, l]) for m in range(a, b) for l in range(nb))
+                if ext and A_m is not None:
+                    b_om += (
+                        float(np.linalg.norm(rot_m[a:b, a:b]))
+                        + 2.0 * math.sqrt(sum(float(d2_m[m, l] + dvr_m[m, l] ** 2) for m in range(a, b) for l in range(nb)))
+                        * float(np.linalg.norm(A_m[a:b]))
+                        + float(np.linalg.norm(A_m[a:b, a:b])) ** 2
+                    )
+                vv = sum(float(v2_m[m, n]) for m in range(a, b) for n in range(a, b))
+                val = math.sqrt(vv) * b_om
+            elif key == "omegaspin":
+                b_om = sum(float(dc_m[m, l] * kap_m[m, l]) for m in range(a, b) for l in range(nb))
+                if ext and A_m is not None:
+                    b_om += (
+                        float(np.linalg.norm(rot_m[a:b, a:b]))
+                        + 2.0 * math.sqrt(sum(float(d2_m[m, l] + dvr_m[m, l] ** 2) for m in range(a, b) for l in range(nb)))
+                        * float(np.linalg.norm(A_m[a:b]))
+                        + float(np.linalg.norm(A_m[a:b, a:b])) ** 2
+                    )
+                ss = sum(float(s2_m[m, n]) for m in range(a, b) for n in range(a, b))
+                val = b_om * math.sqrt(ss)
+            elif key == "velmorb":
+                b_mm = sum(
+                    float(dc_m[m, l] * abs(E_arr[l] - E_arr[m]) * kap_m[m, l])
+                    for m in range(a, b) for l in range(nb)
+                )
+                vv = sum(float(v2_m[m, n]) for m in range(a, b) for n in range(a, b))
+                val = math.sqrt(vv) * b_mm
+            elif key == "omegamorb":
+                b_om_pre = sum(float(dc_m[m, l]) for m in range(a, b) for l in range(nb))
+                b_om_c = sum(float(dc_m[m, l] * kap_m[m, l]) for m in range(a, b) for l in range(nb))
+                b_mm_pre = sum(float(dc_m[m, l] * abs(E_arr[l] - E_arr[m])) for m in range(a, b) for l in range(nb))
+                b_mm_c = sum(
+                    float(dc_m[m, l] * abs(E_arr[l] - E_arr[m]) * kap_m[m, l])
+                    for m in range(a, b) for l in range(nb)
+                )
+                val = b_om_pre * b_mm_c + b_om_c * b_mm_pre
+            elif key == "qm_band":
+                val = sum(
+                    float((3.0 * d2_m[m, l] + 2.0 * math.sqrt(d2_m[m, l]) * dvr_m[m, l]) * kap_m[m, l])
+                    for m in range(a, b) for l in range(nb)
+                )
+                if ext:
+                    if F_m is not None:
+                        val += float(np.linalg.norm(F_m[a:b, a:b])) + 2.0 * float(np.linalg.norm(F_m[a:b]))
+                    if A_m is not None:
+                        for m in range(a, b):
+                            for l in range(nb):
+                                if a <= l < b:
+                                    continue
+                                d_ml = math.sqrt(float(d2_m[m, l]))
+                                a_ml = float(np.linalg.norm(A_m[m, l]))
+                                val += 2.0 * ((d_ml + float(dvr_m[m, l])) * a_ml + d_ml * float(a_r[m] + a_r[l])) * float(kap_m[m, l])
+                        ann = float(np.linalg.norm(A_m[a:b, a:b]))
+                        val += ann * ann + 2.0 * ann * float(np.linalg.norm(A_m[a:b]))
+            else:
+                raise AssertionError(key)
+            out += w_abs * val
+        return out
+
+    # 1) Singleton fast vectorized path (len(cl) == nb, ext=False) with non-contiguous active bands, all-zero w, all-active w
+    cl_sing = [(i, i + 1) for i in range(nb)]
+    w_sparse = np.array([
+        [0.0, 0.0, 0.0, 0.0],       # inactive band 0
+        [0.35, 0.0, -0.18, 0.0],    # active band 1 (with negative entry to test abs(w))
+        [0.0, 0.72, 0.11, 0.0],     # active band 2
+        [0.0, 0.0, 0.0, 0.0],       # inactive band 3
+        [0.0, 0.25, 0.0, -0.64],    # active band 4
+    ], dtype=np.float64)
+    w_zero = np.zeros((nb, nE), dtype=np.float64)
+    w_full = rng.uniform(-0.8, 0.9, (nb, nE))
+
+    for w_case, expect_pos in ((w_sparse, True), (w_zero, False), (w_full, True)):
+        for f_arg in (None, np.zeros((nb, nE), dtype=np.float64)):
+            for key in w_keys:
+                got = sr_resp._cluster_scale_k(
+                    key, E, cl_sing, f_arg, w_case, None, None, d2, dvr_norm, dcross, None, kap,
+                    v2, None, s2, j2, None, None, None, None, None, None, None, False,
+                )
+                ref = _ref_scalar_w(
+                    key, E, cl_sing, w_case, d2, dvr_norm, dcross, kap, v2, s2, j2, None, None, None, None, False,
+                )
+                assert got.shape == (nE,)
+                assert np.allclose(got, ref, rtol=1e-14, atol=1e-15), f"singleton {key}: got={got}, ref={ref}"
+                if expect_pos:
+                    assert np.all(got > 0.0), f"singleton {key} expected positive entries: {got}"
+                else:
+                    assert np.array_equal(got, np.zeros(nE))
+
+    # 2) Degenerate clustered path (len(cl) < nb, ext=False) with an inactive cluster + active degenerate clusters
+    E_cl = np.array([-0.8, -0.8, 0.15, 1.3, 1.3], dtype=np.float64)
+    cl_deg = [(0, 2), (2, 3), (3, 5)]
+    d2_cl, dvr_cl, dc_cl, kap_cl = d2.copy(), dvr_norm.copy(), dcross.copy(), kap.copy()
+    for a, b in cl_deg:
+        d2_cl[a:b, a:b] = 0.0
+        dvr_cl[a:b, a:b] = 0.0
+        dc_cl[a:b, a:b] = 0.0
+        kap_cl[a:b, a:b] = 1.0
+    w_cl = np.array([
+        [0.4, 0.0, -0.2, 0.1],   # active 2-band cluster (0, 2)
+        [0.0, 0.0, 0.0, 0.0],    # inactive singleton cluster (2, 3)
+        [0.0, 0.55, 0.0, 0.3],   # active 2-band cluster (3, 5)
+    ], dtype=np.float64)
+    for key in w_keys:
+        got = sr_resp._cluster_scale_k(
+            key, E_cl, cl_deg, None, w_cl, None, None, d2_cl, dvr_cl, dc_cl, None, kap_cl,
+            v2, None, s2, j2, None, None, None, None, None, None, None, False,
+        )
+        ref = _ref_scalar_w(
+            key, E_cl, cl_deg, w_cl, d2_cl, dvr_cl, dc_cl, kap_cl, v2, s2, j2, None, None, None, None, False,
+        )
+        assert np.allclose(got, ref, rtol=1e-14, atol=1e-15), f"clustered {key}: got={got}, ref={ref}"
+        assert np.all(got > 0.0)
+
+    # 3) External-terms path (ext=True) with sparse active bands
+    for key in w_keys:
+        got = sr_resp._cluster_scale_k(
+            key, E, cl_sing, None, w_sparse, None, None, d2, dvr_norm, dcross, None, kap,
+            v2, None, s2, j2, None, None, None, A, a_row, rotAA, F_mat, True,
+        )
+        ref = _ref_scalar_w(
+            key, E, cl_sing, w_sparse, d2, dvr_norm, dcross, kap, v2, s2, j2, A, a_row, rotAA, F_mat, True,
+        )
+        assert np.allclose(got, ref, rtol=1e-14, atol=1e-15), f"ext=True {key}: got={got}, ref={ref}"
+        assert np.all(got > 0.0)
