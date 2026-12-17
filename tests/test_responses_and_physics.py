@@ -764,3 +764,146 @@ def test_historical_physics_spot_checks_qwz_bhz_ruo2_kubo_and_2d_slab_unwrapping
     cfg_2d_strict = dict(cfg_2d_floor, symmetry_abs_tol=0.1)
     with pytest.raises(ValueError, match="breaks the magnetic point group"):
         sr_resp._finish(m_v25, raw_bcd, {"bcd": None}, ("bcd",), cfg_2d_strict, raw_available=True)
+
+
+def test_quantum_metric_sea_truncated_subspace_full_prefix_term():
+    """Regression: `quantum_metric_sea` includes the `f[-1]` full-Wannier-space term when `external_terms=True`.
+
+    Constructs an exact 8-band gapped parent (`H_parent(k) = D(k) Q (H_low + H_high) Q^dag D(k)^dag`
+    with integer lattice-vector phases `D(k) = diag(exp(i k . delta_j))`) and its exact 4-band lower
+    Wannier projection carrying non-zero `AA` and `FF` (`FF != AA @ AA`) under an 8-op magnetic point group.
+    """
+    L = np.diag([3.0, 3.5, 4.0])
+    cr = sr.prepare_crystal_from_arrays(L, [[0.0, 0.0, 0.0]], ["Fe"], [[0.0, 0.0, 1.0]])
+    assert len(cr.mtb_ops) == 8
+
+    # Constant unitary Q mixing opposite-delta parity combinations between lower-4 and upper-4 subspaces
+    th = 0.65
+    s2 = 1.0 / math.sqrt(2.0)
+    deltas_sp = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], dtype=int)
+    px_p = np.array([s2, s2, 0.0, 0.0])
+    px_m = np.array([s2, -s2, 0.0, 0.0])
+    py_p = np.array([0.0, 0.0, s2, s2])
+    py_m = np.array([0.0, 0.0, s2, -s2])
+    Q_sp = np.column_stack([
+        math.cos(th) * px_p + math.sin(th) * py_p,
+        px_m,
+        -math.sin(th) * px_p + math.cos(th) * py_p,
+        py_m,
+    ])
+    Q = np.kron(Q_sp, np.eye(2))
+    deltas = np.repeat(deltas_sp, 2, axis=0)
+
+    # Lower 4 bands span ~[-2.7, +0.29] eV (4th band spans [-0.73, +0.29] eV); upper 4 bands sit at +8.2..+9.3 eV
+    sz = np.diag([1.0, -1.0])
+    H_low: dict[tuple[int, int, int], np.ndarray] = {}
+    H_low[(0, 0, 0)] = (np.kron(np.diag([-1.6, -0.5]), np.eye(2)) + np.kron(np.diag([0.12, 0.18]), sz)).astype(
+        np.complex128
+    )
+    for sgn in (1, -1):
+        H_low[(sgn, 0, 0)] = np.kron(np.array([[0.22, sgn * 0.14], [-sgn * 0.14, -0.18]]), np.eye(2)).astype(
+            np.complex128
+        )
+        H_low[(0, sgn, 0)] = np.kron(np.diag([0.15, 0.075]), np.eye(2)).astype(np.complex128)
+        H_low[(0, 0, sgn)] = np.kron(np.diag([0.12, 0.048]), np.eye(2)).astype(np.complex128)
+    H_high = {(0, 0, 0): np.diag([8.2, 8.4, 9.1, 9.3]).astype(np.complex128)}
+
+    # Exact finite-range 8-band parent Hamiltonian
+    H_parent: dict[tuple[int, int, int], np.ndarray] = {}
+    for R0 in sorted(set(H_low) | set(H_high)):
+        M0 = np.zeros((8, 8), dtype=np.complex128)
+        if R0 in H_low:
+            M0[:4, :4] = H_low[R0]
+        if R0 in H_high:
+            M0[4:, 4:] = H_high[R0]
+        MQ = Q @ M0 @ Q.conj().T
+        for m in range(8):
+            for n in range(8):
+                val = MQ[m, n]
+                if abs(val) > 1e-15:
+                    R_new = tuple(int(x) for x in (np.array(R0) + deltas[m] - deltas[n]))
+                    H_parent.setdefault(R_new, np.zeros((8, 8), dtype=np.complex128))[m, n] += val
+
+    # Exact projected 4-band Wannier AA(R=0) and FF(R=0) with FF != AA @ AA
+    delta_cart = deltas @ L
+    Q_low = Q[:, :4]
+    AA0 = -np.einsum("jm,ja,jn->mna", Q_low.conj(), delta_cart, Q_low).astype(np.complex128)
+    FF0 = np.einsum("jm,ja,jb,jn->mnab", Q_low.conj(), delta_cart, delta_cart, Q_low).astype(np.complex128)
+    assert float(np.linalg.norm(FF0 - np.einsum("mka,knb->mnab", AA0, AA0))) > 1.0
+
+    R_low_list = list(H_low.keys())
+    AA_arr = np.zeros((len(R_low_list), 4, 4, 3), dtype=np.complex128)
+    FF_arr = np.zeros((len(R_low_list), 4, 4, 3, 3), dtype=np.complex128)
+    idx0 = R_low_list.index((0, 0, 0))
+    AA_arr[idx0] = AA0
+    FF_arr[idx0] = FF0
+
+    sys_parent = make_wb_system(L, np.zeros((8, 3)), H_parent, internal_only=True)
+    sys_wann = make_wb_system(L, np.zeros((4, 3)), H_low, extra={"AA": AA_arr, "FF": FF_arr}, internal_only=False)
+    wm_parent = sr.WannierModel(sys_parent, cr, spin_order="interlaced")
+    wm_wann = sr.WannierModel(sys_wann, cr, spin_order="interlaced")
+
+    nk = (4, 4, 4)
+    ef = np.array([-0.30, 2.0])  # -0.30 eV inside 4th band; 2.0 eV in gap above all 4 bands
+
+    # (a) external_terms=True matches exact 8-band parent and WannierBerri QuantumMetric_FermiSea to < 1e-10
+    r_par_0 = sr.compute_responses(
+        wm_parent, None, ("quantum_metric_sea",), efermi=ef, nk=nk, temp_k=0.0, external_terms=False, symmetry="raw"
+    )
+    r_wan_0 = sr.compute_responses(
+        wm_wann, None, ("quantum_metric_sea",), efermi=ef, nk=nk, temp_k=0.0, external_terms=True, symmetry="raw"
+    )
+    with sr_wb.wb_context() as wb:
+        grid = wb.Grid(sys_wann, NK=list(nk), NKFFT=[1, 1, 1])
+        res_wb = wb.run(
+            sys_wann,
+            grid=grid,
+            calculators={
+                "qm": wb.calculators.static.QuantumMetric_FermiSea(
+                    Efermi=ef, kwargs_formula={"external_terms": True}
+                )
+            },
+            print_Kpoints=False,
+        )
+        wb_qm = res_wb.results["qm"].data
+
+    assert float(np.linalg.norm(r_wan_0.values["quantum_metric_sea"][1])) > 0.1
+    assert np.allclose(r_wan_0.values["quantum_metric_sea"], r_par_0.values["quantum_metric_sea"], atol=1e-10, rtol=1e-10)
+    assert np.allclose(r_wan_0.values["quantum_metric_sea"], wb_qm, atol=1e-10, rtol=1e-10)
+
+    # Also at T = 300 K (partial occupation of 4th band at -0.30 eV and full occupation at 2.0 eV)
+    r_par_T = sr.compute_responses(
+        wm_parent, None, ("quantum_metric_sea",), efermi=ef, nk=nk, temp_k=300.0, external_terms=False, symmetry="raw"
+    )
+    r_wan_T = sr.compute_responses(
+        wm_wann, None, ("quantum_metric_sea",), efermi=ef, nk=nk, temp_k=300.0, external_terms=True, symmetry="raw"
+    )
+    assert np.allclose(r_wan_T.values["quantum_metric_sea"], r_par_T.values["quantum_metric_sea"], atol=1e-10, rtol=1e-10)
+
+    # (b) external_terms=False with all 4 bands occupied obeys exact filled-band sum rule (0.0)
+    r_wan_int = sr.compute_responses(
+        wm_wann, None, ("quantum_metric_sea",), efermi=2.0, nk=nk, temp_k=0.0, external_terms=False, symmetry="raw"
+    )
+    assert np.allclose(r_wan_int.values["quantum_metric_sea"], 0.0, atol=1e-14, rtol=0.0)
+
+    # (c) use_irred_kpt=True vs False agree under the 8-op magnetic point group
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        r_irred = sr.compute_responses(
+            wm_wann, None, ("quantum_metric_sea",), efermi=ef, nk=nk, temp_k=300.0,
+            external_terms=True, use_irred_kpt=True,
+        )
+    r_full = sr.compute_responses(
+        wm_wann, None, ("quantum_metric_sea",), efermi=ef, nk=nk, temp_k=300.0,
+        external_terms=True, use_irred_kpt=False,
+    )
+    assert np.allclose(r_irred.values["quantum_metric_sea"], r_full.values["quantum_metric_sea"], atol=1e-10, rtol=1e-10)
+
+    # (d) symmetry="raw" (want_scale=True) yields finite positive Davis-Kahan scale including the f[-1] gap point
+    cfg_raw = sr_resp._validate(
+        wm_wann, None, ("quantum_metric_sea",), ef, nk, (0.0, 0.0, 0.0),
+        300.0, 0.0, 1.0, 1e-6, "raw", False, False, True, "simple", 1e-6, 1e-9,
+    )
+    raw_vals, scales = sr_resp._run_wannierberri(wm_wann, ["quantum_metric_sea"], cfg_raw)
+    assert np.allclose(raw_vals["quantum_metric_sea"], r_wan_T.values["quantum_metric_sea"], atol=1e-12, rtol=1e-12)
+    assert np.all(np.isfinite(scales["quantum_metric_sea"])) and np.all(scales["quantum_metric_sea"] > 1.0)

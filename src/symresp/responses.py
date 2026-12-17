@@ -738,6 +738,12 @@ def _wb_classes():
                             acc_k += inc
                             if incs is not None:
                                 incs[ik] += inc
+                    if np.any(f[-1]):
+                        tr = f_obj.trace(ik, np.arange(0, nb), np.arange(nb, nb))
+                        inc = np.tensordot(f[-1], tr, axes=0)
+                        acc_k += inc
+                        if incs is not None:
+                            incs[ik] += inc
                 elif use_spinomega_pairs:
                     f_obj = forms["spinomega"]
                     for ic in range(len(cl) - 1):
