@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -20,6 +20,7 @@ from scipy.constants import e as elementary_charge, hbar
 from scipy.special import expit
 
 from . import native_engine as ne
+from .crystal import PreparedCrystal
 from .symmetry_tensors import (ALL_OBSERVABLES, DEFAULT_OBSERVABLES, KUBO_STREDA_OBSERVABLES,
                                TENSOR_REGISTRY, _check_bool as _bool, _check_real as _real, _is_int, _names,
                                project_tensor, symmetry_violation, tensor_constraint)
@@ -103,6 +104,27 @@ class ResponseResult:
     symmetrize: bool
     include_fermi_sea: bool | None = None
     used_irred_kpt: bool = False       # True only for WannierBerri on the irreducible k mesh
+
+
+@dataclass(frozen=True)
+class ConvergenceResult:
+    r"""Result of an iterative uniform k-mesh convergence run (`converge_kmesh`).
+
+    ## Attributes
+
+    | name | type | meaning |
+    |---|---|---|
+    | `result` | `ResponseResult` | the final evaluated `ResponseResult` (same object as `history[-1]`) |
+    | `converged` | bool | True iff all observables met `rtol`/`atol` on the last doubling step and no broadening/hotspot diagnostic remained active |
+    | `history` | tuple of `ResponseResult` | every evaluated mesh in order: `nk0`, `2*nk0`, ... |
+    | `rel_change` | dict of float | per observable, the last step's max scale-normalized change across `efermi` (`inf` if `< 2` steps) |
+    | `reason` | str | `'converged'`, `'max_kpoints'`, `'broadening'`, or `'hotspot'` |
+    """
+    result: ResponseResult
+    converged: bool
+    history: tuple        # tuple of ResponseResult from nk0, 2*nk0, ...
+    rel_change: dict      # obs -> float (last step's max scale-normalized change; inf if < 2 steps)
+    reason: str           # "converged" | "max_kpoints" | "broadening" | "hotspot"
 
 
 # ------------------------------------------------------------------ validation
@@ -1031,12 +1053,13 @@ def _assemble(base_values, base_scales, names):
     return out, scales
 
 
-def _hotspot_warnings(model, raw, scales, names, cfg, hot):
+def _hotspot_warnings(model, raw, scales, names, cfg, hot) -> bool:
     """At most one UserWarning per observable whose k-mesh sum is dominated by fewer than g + 1 points."""
     eps = np.finfo(np.float64).eps
     g1 = hot.g1
     label_kind = "symmetry-projected" if cfg["symmetrize"] else "raw"
     mesh_kind = "irreducible-wedge" if cfg["use_irred_kpt"] else "full-grid"
+    emitted = False
     for name in names:
         raw_arr = np.array(raw[name], dtype=float)
         T = project_tensor(model.crystal, raw_arr, name) if cfg["symmetrize"] else raw_arr
@@ -1055,11 +1078,13 @@ def _hotspot_warnings(model, raw, scales, names, cfg, hot):
             if len(hot_set) < g1 and share > 0.5 and (worst is None or share > worst[2]):
                 worst = (ie, len(hot_set), share)
         if worst is not None:
+            emitted = True
             ie, count, share = worst
             warnings.warn(f"{name}: at efermi = {cfg['efermi'][ie]:.6g} eV, {count} k-point(s) carry {share:.0%} "
                           f"of the {label_kind} |T| (fewer than g + 1 = {g1} points); the {mesh_kind} sum is "
                           "dominated by a band-crossing hotspot. Use a denser or shifted nk mesh and compare",
                           UserWarning, stacklevel=3)
+    return emitted
 
 
 def _elec_lattice(model) -> np.ndarray:
@@ -1240,9 +1265,16 @@ def compute_responses(model, params=None, observables=DEFAULT_OBSERVABLES, *, ef
         step_tracker = _SurfaceStepTracker(_elec_lattice(model), cfg["nk"], cfg["two_d"], cfg["efermi"], w_eff)
     base_raw, base_scales = _run_wannierberri(model, base, cfg, hot, step_tracker)
     raw, scales = _assemble(base_raw, base_scales, cfg["names"])
+    hotspot_dominated = False
     if hot is not None:
-        _hotspot_warnings(model, raw, scales, cfg["names"], cfg, hot)
-    if step_tracker is not None and w_eff is not None and step_tracker.max_step_ev > 0.0 and w_eff < 0.2 * step_tracker.max_step_ev:
+        hotspot_dominated = _hotspot_warnings(model, raw, scales, cfg["names"], cfg, hot)
+    broadening_underresolved = bool(
+        step_tracker is not None
+        and w_eff is not None
+        and step_tracker.max_step_ev > 0.0
+        and w_eff < 0.2 * step_tracker.max_step_ev
+    )
+    if broadening_underresolved:
         warnings.warn(
             f"Fermi-surface observable(s) {active_surf_names}: effective broadening {w_eff * 1e3:.2f} meV is narrower than "
             f"0.2 * max directional k-step ({0.2 * step_tracker.max_step_ev * 1e3:.2f} meV, step ~ "
@@ -1251,9 +1283,14 @@ def compute_responses(model, params=None, observables=DEFAULT_OBSERVABLES, *, ef
             stacklevel=2,
         )
     values, violations = _finish(model, raw, scales, cfg["names"], cfg, raw_available=not irred)
-    return _result(cfg, values, violations, engine="wannierberri", broadening=cfg["broadening"],
-                   tau_fs=cfg["tau_fs"], degen_thresh=cfg["degen_thresh"], include_fermi_sea=None,
-                   used_irred_kpt=irred)
+    res = _result(cfg, values, violations, engine="wannierberri", broadening=cfg["broadening"],
+                  tau_fs=cfg["tau_fs"], degen_thresh=cfg["degen_thresh"], include_fermi_sea=None,
+                  used_irred_kpt=irred)
+    object.__setattr__(res, "_diagnostics", {
+        "broadening_underresolved": broadening_underresolved,
+        "hotspot_dominated": hotspot_dominated,
+    })
+    return res
 
 
 def _result(cfg, values, violations, **kw):
@@ -1538,3 +1575,311 @@ def kubo_streda(model, params=None, observables=("dos", "drude", "ahc", "hall_ve
     values, violations = _finish(model, raw, scales, names, cfg, raw_available=True)
     return _result(cfg, values, violations, engine="kubo_streda", broadening="lorentzian", tau_fs=None,
                    degen_thresh=None, include_fermi_sea=include_fermi_sea, used_irred_kpt=False)
+
+
+# ------------------------------------------------------------------ Iterative k-mesh convergence
+def _is_235_smooth(n: int) -> bool:
+    for p in (2, 3, 5):
+        while n % p == 0:
+            n //= p
+    return n == 1
+
+
+def _next_235_smooth(n: int, *, multiple_of: int = 1) -> int:
+    k = max(1, int(n))
+    if multiple_of > 1:
+        rem = k % multiple_of
+        if rem:
+            k += multiple_of - rem
+    while not _is_235_smooth(k):
+        k += multiple_of
+    return k
+
+
+def _component_needs_mult6(comp: list[int], k_ops: list[np.ndarray]) -> bool:
+    """True when a symmetry-tied axis component has a 3-fold/6-fold or non-signed-permutation operation."""
+    if len(comp) < 2:
+        return False
+    eye = np.eye(len(comp), dtype=int)
+    for M in k_ops:
+        sub = np.rint(M[np.ix_(comp, comp)]).astype(int)
+        nz = np.abs(sub) > 0
+        is_signed_perm = bool(
+            np.all(nz.sum(axis=0) == 1)
+            and np.all(nz.sum(axis=1) == 1)
+            and np.all(np.abs(sub[nz]) == 1)
+        )
+        if not is_signed_perm:
+            return True
+        sub2 = sub @ sub
+        if not np.array_equal(sub2, eye):
+            sub6 = sub2 @ sub2 @ sub2
+            if np.array_equal(sub6, eye):
+                return True
+    return False
+
+
+def _symmetry_closed_nk(
+    crystal: PreparedCrystal,
+    dk_inv_a: float,
+    *,
+    two_d: bool = False,
+    kshift: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    min_nk: int = 4,
+) -> tuple[int, int, int]:
+    """Build a symmetry-closed, {2, 3, 5}-smooth uniform k-mesh from a target spacing `dk_inv_a` (A^-1)."""
+    if not isinstance(crystal, PreparedCrystal):
+        raise ValueError(f"crystal must be a PreparedCrystal, got {type(crystal).__name__}")
+    dk_inv_a = _real(dk_inv_a, "dk_inv_a", positive=True)
+    two_d = _bool(two_d, "two_d")
+    kshift = _kshift(kshift)
+    if not _is_int(min_nk) or int(min_nk) < 1:
+        raise ValueError(f"min_nk must be a positive int (no bool or float), got {min_nk!r}")
+    min_nk = int(min_nk)
+    if two_d:
+        check_plane(crystal)
+
+    L = np.asarray(crystal.lattice, dtype=np.float64)
+    B = 2.0 * math.pi * np.linalg.inv(L).T
+    b_len = np.linalg.norm(B, axis=1)
+    raw = [max(min_nk, int(math.ceil(float(b_len[j]) / dk_inv_a))) for j in range(3)]
+    if two_d:
+        raw[2] = 1
+
+    active_axes = (0, 1) if two_d else (0, 1, 2)
+    parent = {i: i for i in active_axes}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    k_ops = _k_space_ops(crystal)
+    for M in k_ops:
+        for i in active_axes:
+            for j in active_axes:
+                if i != j and abs(M[i, j]) > 1e-9:
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+
+    comps: dict[int, list[int]] = {}
+    for i in active_axes:
+        comps.setdefault(_find(i), []).append(i)
+
+    nk_list = [1, 1, 1]
+    for comp in comps.values():
+        base_count = max(raw[i] for i in comp)
+        mult = 6 if _component_needs_mult6(comp, k_ops) else 1
+        count = _next_235_smooth(base_count, multiple_of=mult)
+        for i in comp:
+            nk_list[i] = count
+
+    nk = (nk_list[0], nk_list[1], 1 if two_d else nk_list[2])
+    _mesh_closure(crystal, nk, kshift)
+    return nk
+
+
+def _parse_atol(atol: float | Mapping[str, float]) -> float | dict[str, float]:
+    if isinstance(atol, Mapping):
+        out = {}
+        for k, v in atol.items():
+            if not isinstance(k, str) or k not in TENSOR_REGISTRY:
+                raise ValueError(f"unknown observable {k!r} in atol; known: {tuple(TENSOR_REGISTRY)}")
+            out[k] = _real(v, f"atol[{k!r}]", minimum=0.0)
+        return out
+    return _real(atol, "atol", minimum=0.0)
+
+
+def _result_diagnostics(res: ResponseResult) -> dict[str, bool]:
+    diag = getattr(res, "_diagnostics", None)
+    if not isinstance(diag, Mapping):
+        return {"broadening_underresolved": False, "hotspot_dominated": False}
+    return {
+        "broadening_underresolved": bool(diag.get("broadening_underresolved", False)),
+        "hotspot_dominated": bool(diag.get("hotspot_dominated", False)),
+    }
+
+
+def _validate_eval_result(
+    res: object,
+    expected_nk: tuple[int, int, int],
+    expected_two_d: bool,
+    expected_kshift: tuple[float, float, float],
+    prev: ResponseResult | None = None,
+) -> ResponseResult:
+    if not isinstance(res, ResponseResult):
+        raise ValueError(f"evaluate(nk) must return a ResponseResult, got {type(res).__name__}")
+    if tuple(res.nk) != expected_nk:
+        raise ValueError(
+            f"evaluate(nk) returned ResponseResult with nk={res.nk!r}, expected {expected_nk!r}; "
+            "make sure evaluate forwards nk"
+        )
+    if bool(res.two_d) != expected_two_d:
+        raise ValueError(
+            f"evaluate(nk) returned ResponseResult with two_d={res.two_d!r}, expected {expected_two_d!r}; "
+            "make sure evaluate forwards two_d"
+        )
+    if not np.allclose(
+        np.asarray(res.kshift, dtype=np.float64),
+        np.asarray(expected_kshift, dtype=np.float64),
+        rtol=0.0,
+        atol=1e-12,
+    ):
+        raise ValueError(
+            f"evaluate(nk) returned ResponseResult with kshift={res.kshift!r}, expected {expected_kshift!r}; "
+            "make sure evaluate forwards kshift"
+        )
+    if prev is not None:
+        if set(res.values) != set(prev.values):
+            raise ValueError(
+                f"evaluate(nk) returned inconsistent observables {sorted(res.values)} vs {sorted(prev.values)}"
+            )
+        if res.efermi.shape != prev.efermi.shape or not np.allclose(res.efermi, prev.efermi, rtol=0.0, atol=1e-12):
+            raise ValueError("evaluate(nk) returned inconsistent efermi grids across refinements")
+    return res
+
+
+def _compare_step(
+    res_prev: ResponseResult,
+    res_curr: ResponseResult,
+    *,
+    rtol: float,
+    atol_cfg: float | dict[str, float],
+) -> tuple[bool, dict[str, float]]:
+    all_passed = True
+    rel_change: dict[str, float] = {}
+    for obs in res_curr.values:
+        T1 = np.asarray(res_curr.values[obs], dtype=np.float64)
+        T0 = np.asarray(res_prev.values[obs], dtype=np.float64)
+        atol_obs = atol_cfg.get(obs, 0.0) if isinstance(atol_cfg, dict) else atol_cfg
+        if T1.size == 0 and T0.size == 0:
+            rel_change[obs] = 0.0
+            continue
+        if not (np.all(np.isfinite(T1)) and np.all(np.isfinite(T0))):
+            rel_change[obs] = float("inf")
+            all_passed = False
+            continue
+        scale_obs = max(float(np.max(np.abs(T1))), float(np.max(np.abs(T0))))
+        if scale_obs == 0.0:
+            rel_change[obs] = 0.0
+            continue
+        nE = T1.shape[0]
+        t1_2d = T1.reshape(nE, -1)
+        t0_2d = T0.reshape(nE, -1)
+        diff_e = np.max(np.abs(t1_2d - t0_2d), axis=1)
+        mag_e = np.maximum(np.max(np.abs(t1_2d), axis=1), np.max(np.abs(t0_2d), axis=1))
+        ref_e = np.maximum(mag_e, 1e-2 * scale_obs)
+        denom_e = atol_obs + rtol * ref_e
+        passed_obs = bool(np.all(diff_e <= denom_e))
+        rel_change[obs] = float(np.max(diff_e / ref_e))
+        if not passed_obs:
+            all_passed = False
+    return all_passed, rel_change
+
+
+def converge_kmesh(
+    evaluate,
+    crystal: PreparedCrystal,
+    *,
+    dk_inv_a: float = 0.15,
+    nk0: tuple[int, int, int] | None = None,
+    two_d: bool = False,
+    kshift: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rtol: float = 1e-2,
+    atol: float | Mapping[str, float] = 0.0,
+    max_kpoints: int = 200_000,
+) -> ConvergenceResult:
+    r"""Iteratively double a symmetry-closed uniform k-mesh until every observable converges.
+
+    Builds a symmetry-closed, `{2, 3, 5}`-smooth initial mesh `nk0` from `dk_inv_a` (unless `nk0` is
+    supplied), calls `evaluate(nk)` at `nk0`, `2*nk0`, `4*nk0`, ... while the total k-point count stays
+    within `max_kpoints`, and stops once every observable satisfies a per-observable, scale-aware
+    tolerance and no broadening or hotspot diagnostic remains active.
+
+    ## Parameters
+
+    | name | type | meaning |
+    |---|---|---|
+    | `evaluate` | callable `nk -> ResponseResult` | wraps `compute_responses(..., nk=nk)` or `kubo_streda(..., nk=nk)`; must forward `nk`, `two_d`, and `kshift` |
+    | `crystal` | `PreparedCrystal` | crystal whose magnetic point group and lattice determine the base mesh and symmetry closure |
+    | `dk_inv_a` | float > 0 | target reciprocal spacing in $\text{\AA}^{-1}$ when `nk0` is None |
+    | `nk0` | 3 ints or None | explicit starting mesh (validated against `two_d` and magnetic point-group closure) |
+    | `two_d` | bool | keep `nk[2] == 1` across all refinements |
+    | `kshift` | 3 floats in [0, 1) | expected mesh shift (validated for symmetry closure up front) |
+    | `rtol` | float > 0 | relative convergence tolerance per observable |
+    | `atol` | float $\geq 0$ or dict | absolute convergence tolerance (scalar or per-observable mapping over `TENSOR_REGISTRY`) |
+    | `max_kpoints` | int $\geq 1$ | maximum k-point count allowed (including the starting mesh `nk0`) |
+
+    ## Returns
+
+    `ConvergenceResult` with the final `ResponseResult`, `converged`, full `history`, per-observable
+    `rel_change`, and termination `reason` (`'converged'`, `'max_kpoints'`, `'broadening'`, or `'hotspot'`).
+    """
+    if not callable(evaluate):
+        raise ValueError(f"evaluate must be callable, got {type(evaluate).__name__}")
+    if not isinstance(crystal, PreparedCrystal):
+        raise ValueError(f"crystal must be a PreparedCrystal, got {type(crystal).__name__}")
+    dk_inv_a = _real(dk_inv_a, "dk_inv_a", positive=True)
+    two_d = _bool(two_d, "two_d")
+    kshift = _kshift(kshift)
+    rtol = _real(rtol, "rtol", positive=True)
+    atol_cfg = _parse_atol(atol)
+    if not _is_int(max_kpoints) or int(max_kpoints) < 1:
+        raise ValueError(f"max_kpoints must be a positive int (no bool or float), got {max_kpoints!r}")
+    max_kpoints = int(max_kpoints)
+    if two_d:
+        check_plane(crystal)
+
+    if nk0 is None:
+        nk = _symmetry_closed_nk(crystal, dk_inv_a, two_d=two_d, kshift=kshift)
+    else:
+        nk = _nk(nk0, two_d)
+        _mesh_closure(crystal, nk, kshift)
+    n_init = nk[0] * nk[1] * nk[2]
+    if n_init > max_kpoints:
+        raise ValueError(
+            f"starting mesh nk0={nk} has {n_init} k-points > max_kpoints={max_kpoints}; "
+            "increase max_kpoints or pass a coarser nk0 / larger dk_inv_a"
+        )
+
+    history: list[ResponseResult] = []
+    res_curr = _validate_eval_result(evaluate(nk), nk, two_d, kshift)
+    history.append(res_curr)
+    rel_change: dict[str, float] = {obs: float("inf") for obs in res_curr.values}
+    passed_all = False
+
+    while True:
+        nk_next = (2 * nk[0], 2 * nk[1], 1 if two_d else 2 * nk[2])
+        if nk_next[0] * nk_next[1] * nk_next[2] > max_kpoints:
+            break
+        nk = nk_next
+        res_prev = res_curr
+        res_curr = _validate_eval_result(evaluate(nk), nk, two_d, kshift, prev=res_prev)
+        history.append(res_curr)
+        passed_all, rel_change = _compare_step(res_prev, res_curr, rtol=rtol, atol_cfg=atol_cfg)
+        diag = _result_diagnostics(res_curr)
+        if passed_all and not diag["broadening_underresolved"] and not diag["hotspot_dominated"]:
+            return ConvergenceResult(
+                result=res_curr,
+                converged=True,
+                history=tuple(history),
+                rel_change=rel_change,
+                reason="converged",
+            )
+
+    diag = _result_diagnostics(res_curr)
+    if passed_all and diag["broadening_underresolved"]:
+        reason = "broadening"
+    elif passed_all and diag["hotspot_dominated"]:
+        reason = "hotspot"
+    else:
+        reason = "max_kpoints"
+    return ConvergenceResult(
+        result=res_curr,
+        converged=False,
+        history=tuple(history),
+        rel_change=rel_change,
+        reason=reason,
+    )

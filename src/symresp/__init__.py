@@ -6,7 +6,7 @@ from .symmetry_tensors import (ALL_OBSERVABLES, DEFAULT_OBSERVABLES, FERMI_SEA_O
                                TensorConstraint, TensorSpec, allowed_tensors, project_tensor,
                                resolve_tensor_spec, symmetry_violation, tensor_constraint)
 from .wb_bridge import WannierModel, load_wannier90, to_wannierberri
-from .responses import ResponseResult, compute_responses, kubo_streda
+from .responses import ConvergenceResult, ResponseResult, compute_responses, converge_kmesh, kubo_streda
 
 __version__ = "1.1.0"
 
@@ -19,5 +19,5 @@ __all__ = [
     'FERMI_SEA_OBSERVABLES', 'FERMI_SURFACE_OBSERVABLES', 'DEFAULT_OBSERVABLES', 'ALL_OBSERVABLES',
     'KUBO_STREDA_OBSERVABLES',
     'to_wannierberri',
-    'ResponseResult', 'compute_responses', 'kubo_streda',
+    'ResponseResult', 'ConvergenceResult', 'compute_responses', 'kubo_streda', 'converge_kmesh',
 ]

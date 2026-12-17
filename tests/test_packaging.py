@@ -17,7 +17,7 @@ import symresp as sr
 
 from conftest import RUO2_3SHELL_JX_PARAMS, SYMRESP_REPO, make_ruo2_crystal_and_roig_params
 
-EXPECTED_EXPORTS_29 = [
+EXPECTED_EXPORTS = [
     "PreparedCrystal",
     "prepare_crystal",
     "prepare_crystal_from_arrays",
@@ -45,17 +45,19 @@ EXPECTED_EXPORTS_29 = [
     "KUBO_STREDA_OBSERVABLES",
     "to_wannierberri",
     "ResponseResult",
+    "ConvergenceResult",
     "compute_responses",
     "kubo_streda",
+    "converge_kmesh",
 ]
 
 
-def test_public_exports_exact_29_and_dataclass_fields():
+def test_public_exports_exact_and_dataclass_fields():
     assert sr.__version__ == "1.1.0"
     assert "__version__" not in sr.__all__
-    assert len(sr.__all__) == 29
-    assert list(sr.__all__) == EXPECTED_EXPORTS_29
-    for sym in EXPECTED_EXPORTS_29:
+    assert len(sr.__all__) == 31
+    assert list(sr.__all__) == EXPECTED_EXPORTS
+    for sym in EXPECTED_EXPORTS:
         assert hasattr(sr, sym), f"missing export {sym}"
     for cut_sym in ("parameter_sensitivity", "SensitivityResult", "align_wannier_eigenpairs"):
         assert not hasattr(sr, cut_sym), f"unexpected public symbol {cut_sym}"
@@ -106,6 +108,13 @@ def test_public_exports_exact_29_and_dataclass_fields():
         "symmetrize",
         "include_fermi_sea",
         "used_irred_kpt",
+    ]
+    assert [f.name for f in dataclasses.fields(sr.ConvergenceResult)] == [
+        "result",
+        "converged",
+        "history",
+        "rel_change",
+        "reason",
     ]
 
 
@@ -274,6 +283,19 @@ def test_frozen_1_1_signatures_and_removed_kwargs_raise_typeerror():
             ("symmetry", "auto"),
             ("symmetry_atol", 1e-6),
             ("symmetry_abs_tol", 1e-9),
+        ],
+    )
+    _check_sig(
+        sr.converge_kmesh,
+        [("evaluate", E), ("crystal", E)],
+        [
+            ("dk_inv_a", 0.15),
+            ("nk0", None),
+            ("two_d", False),
+            ("kshift", (0.0, 0.0, 0.0)),
+            ("rtol", 1e-2),
+            ("atol", 0.0),
+            ("max_kpoints", 200_000),
         ],
     )
 

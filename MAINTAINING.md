@@ -17,7 +17,7 @@ This guide sets the engineering boundaries for keeping `symresp` small, trustwor
 
 ## 3. Public API and physics discipline
 
-- Only the 29 names in `symresp.__all__` are public API; internal modules (`wb_bridge`, `native_engine`, `_cif`) can change freely.
+- Only the 31 names in `symresp.__all__` are public API; internal modules (`wb_bridge`, `native_engine`, `_cif`) can change freely.
 - Grow the API strictly on demand—add a new parameter or tolerance knob only when a real calculation hits a wall.
 - Keep physics invariants strict and fail loudly: right-handed lattice, Hermitian $H(\mathbf{R})$, explicit `spin_order`, Convention-I $\mathbf{A}_{mm}(\mathbf{0}) = \mathbf{0}$, and a closed $\mathbf{k}$-mesh.
 
