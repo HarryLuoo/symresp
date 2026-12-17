@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import sympy as sp
-from scipy.constants import angstrom, electron_mass, elementary_charge as E_CH, hbar, k as KB_SI, physical_constants
+from scipy.constants import elementary_charge as E_CH, hbar, k as KB_SI
 from scipy.spatial.transform import Rotation
 from scipy.special import expit, ndtr
 
@@ -51,16 +51,6 @@ MN3SN_DIR = _external_path("mn3sn")
 TAAS_DIR = _external_path("taas")
 
 # Physical constants for independent pure-NumPy static & Kubo oracles
-BOHR_MAGNETON = E_CH * hbar / (2.0 * electron_mass)
-BOHR_ANG = physical_constants["Bohr radius"][0] / angstrom
-EV_AU = physical_constants["electron volt-hartree relationship"][0]
-FACTOR_MORB_TO_MUB = -(E_CH * angstrom**2) * E_CH / (2.0 * hbar) / BOHR_MAGNETON
-FAC_ORB_Z = E_CH / 2.0 / hbar * angstrom**2
-FAC_SPIN_Z = hbar / (2.0 * electron_mass)
-FACTOR_GME_ORB = FACTOR_MORB_TO_MUB * BOHR_MAGNETON / angstrom**2
-FACTOR_GME_SPIN = -BOHR_MAGNETON / angstrom**2
-FACTOR_AHC = -(E_CH**2 / hbar / angstrom)
-FACTOR_OHMIC = E_CH**2 / hbar / angstrom * 1e-15 * E_CH / hbar
 QUANTUM_G0 = E_CH**2 / (2.0 * math.pi * hbar)   # e^2 / h in S (also e / (2*pi) in (hbar/e) S)
 KB_EV = KB_SI / E_CH
 
@@ -68,8 +58,6 @@ PAULI = np.array(
     [[[0, 1], [1, 0]], [[0, -1j], [1j, 0]], [[1, 0], [0, -1]]],
     dtype=np.complex128,
 )
-ALPHA_IDX = (1, 2, 0)
-BETA_IDX = (2, 0, 1)
 
 
 def magnetictb_hashes() -> dict[str, str]:

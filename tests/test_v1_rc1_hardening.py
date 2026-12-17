@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from pathlib import Path
 import textwrap
 import warnings
 
@@ -306,8 +305,8 @@ def test_v1_kramers_tr_onsite_symmetry_spn_signs_and_p1_blind_spot(tmp_path):
     assert any("spin order cannot be verified from symmetry" in str(w.message) for w in w_tri)
 
 
-def test_v4_m3_readonly_arrays_array_params_coo_validation_and_dense_parity(tmp_path):
-    """V4/M3: read-only TBModel arrays, array p everywhere, check_model _coo bounds, sparse vs pre-refactor dense <= 1e-12."""
+def test_v4_m3_readonly_arrays_array_params_and_coo_validation(tmp_path):
+    """V4/M3: read-only TBModel arrays, array p everywhere, and check_model _coo bounds."""
     crystal, _ = make_ruo2_crystal_and_roig_params("x")
     m3 = sr.build_model(crystal, {"Ru": ["dxy"]}, max_shell=3)
 
@@ -343,24 +342,6 @@ def test_v4_m3_readonly_arrays_array_params_coo_validation_and_dense_parity(tmp_
         sr_wb.check_model(dataclasses.replace(m3, _coo=(r, p, mi, q, bad_v)))
     with pytest.raises(ValueError, match="equal length"):
         sr_wb.check_model(dataclasses.replace(m3, _coo=(r[:-1], p, mi, q, v)))
-
-    # Pre-refactor dense reference parity check (if saved in /tmp/b1_dense_ref.npz)
-    dense_ref = Path("/tmp/b1_dense_ref.npz")
-    if dense_ref.is_file():
-        ref = np.load(dense_ref)
-        m9 = sr.build_model(crystal, {"Ru": ["dxy"]}, max_shell=9)
-        fit9 = sr.fit_eigenpairs(m9, ref["k_ruo2"], ref["E_ruo2"], ref["V_ruo2"])
-        p9 = np.array([fit9.params[nm] for nm in m9.param_names])
-        assert np.linalg.norm(p9 - ref["p_ruo2_9"]) / np.linalg.norm(ref["p_ruo2_9"]) <= 1e-12
-        m_multi = sr.build_model(crystal, {"Ru": ["dxy"], "O": ["pz"]}, max_shell=4)
-        fit_m = sr.fit_eigenpairs(m_multi, ref["k_multi"], ref["E_multi_noisy"], ref["V_multi"])
-        pm = np.array([fit_m.params[nm] for nm in m_multi.param_names])
-        assert np.linalg.norm(pm - ref["p_multi"]) / np.linalg.norm(ref["p_multi"]) <= 1e-12
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            fit_u = sr.fit_eigenpairs(m9, ref["k_ruo2"][:1], ref["E_ruo2"][:1], ref["V_ruo2"][:1], band_indices=[0], model_band_indices=[0])
-        pu = np.array([fit_u.params[nm] for nm in m9.param_names])
-        assert np.linalg.norm(pu - ref["p_under"]) / np.linalg.norm(ref["p_under"]) <= 1e-12
 
 
 def test_v6_system_R_full_boundary_isolation():

@@ -460,8 +460,8 @@ def test_strict_fd_and_unraisable_resource_warning_subprocess(tmp_path):
     assert "FD_HYGIENE_OK" in res.stdout
 
 
-def test_explicit_spn_provenance_shift_invariance_and_synthetic_spin_guards(tmp_path):
-    """BLOCKER C6 & ISSUE-08: .spn provenance, E -> E+C shift invariance, skip=('spn',), direct WannierModel, unwrapped drift."""
+def test_explicit_spn_provenance_and_shift_invariance(tmp_path):
+    """BLOCKER C6 & ISSUE-08 (external DFT): .spn provenance, E -> E+C shift invariance, skip=('spn',), Te 0-D num_wann."""
     require_external(
         Path(f"{PT_SEED}.chk"),
         Path(f"{PT_SEED}.eig"),
@@ -615,6 +615,21 @@ def test_explicit_spn_provenance_shift_invariance_and_synthetic_spin_guards(tmp_
         )
     assert any("synthetic Pauli spin matrices" in str(w.message) for w in w_ext_pauli)
 
+    # Legacy 0-D integer array num_wann on Te System_R.from_npz succeeds
+    with sr_wb.wb_context():
+        from wannierberri.system import System_R
+        from wannierberri.w90files.win import WIN
+
+        s_te = System_R.from_npz(str(TE_NPZ_DIR), legacy=True)
+        w_te = WIN.from_w90_file(str(TE_WIN.with_suffix("")))
+    assert isinstance(s_te.num_wann, np.ndarray) and s_te.num_wann.ndim == 0
+    cr_te = sr.prepare_crystal_from_arrays(w_te["unit_cell_cart"], w_te["atoms_frac"], w_te["atoms_names"])
+    wm_te = sr.WannierModel(copy.deepcopy(s_te), cr_te, spin_order="spn")
+    assert wm_te.num_wann == 24 and isinstance(wm_te.num_wann, int)
+
+
+def test_synthetic_spin_guards_and_spn_invariants(tmp_path):
+    """BLOCKER C6 & ISSUE-08 (synthetic): direct WannierModel .spn provenance, spinless, missing R=0, unwrapped drift, Kramers TR, 0-D num_wann."""
     # Direct WannierModel(sys_with_pauli_SS_and_fake_SH, ..., spin_order="interlaced") does NOT certify _ab_initio_spn
     L_box = np.diag([3.2, 3.3, 3.4])
     cr_box = sr.prepare_crystal_from_arrays(L_box, [[0.0, 0.0, 0.0]], ["Pt"])
@@ -678,17 +693,11 @@ def test_explicit_spn_provenance_shift_invariance_and_synthetic_spin_guards(tmp_
     with pytest.raises(ValueError, match="Kramers time-reversal"):
         sr.load_wannier90(hr_1at, cr_box, spin_order="blocked", format="hr")
 
-    # Legacy 0-D integer array num_wann on Te System_R.from_npz succeeds
-    with sr_wb.wb_context():
-        from wannierberri.system import System_R
-        from wannierberri.w90files.win import WIN
-
-        s_te = System_R.from_npz(str(TE_NPZ_DIR), legacy=True)
-        w_te = WIN.from_w90_file(str(TE_WIN.with_suffix("")))
-    assert isinstance(s_te.num_wann, np.ndarray) and s_te.num_wann.ndim == 0
-    cr_te = sr.prepare_crystal_from_arrays(w_te["unit_cell_cart"], w_te["atoms_frac"], w_te["atoms_names"])
-    wm_te = sr.WannierModel(copy.deepcopy(s_te), cr_te, spin_order="spn")
-    assert wm_te.num_wann == 24 and isinstance(wm_te.num_wann, int)
+    # 0-D integer array num_wann (as produced by legacy System_R.from_npz) coerces cleanly to Python int
+    sys_0d = make_wb_system(L_box, tau_2, {(0, 0, 0): np.diag([-0.5, 0.5])}, spin="interlaced")
+    sys_0d.num_wann = np.array(2, dtype=np.int64)
+    wm_0d = sr.WannierModel(sys_0d, cr_box, spin_order="interlaced")
+    assert wm_0d.num_wann == 2 and isinstance(wm_0d.num_wann, int)
 
 
 def _export_shuffled_hr(
