@@ -528,7 +528,7 @@ def test_fit_eigenpairs_gesvd_fallback_on_svd_nonconvergence(monkeypatch):
     scipy_svd_calls: list[dict] = []
 
     def _spy_scipy_svd(*args, **kwargs):
-        scipy_svd_calls.append(dict(kwargs))
+        scipy_svd_calls.append({"shape": np.asarray(args[0]).shape, **kwargs})
         return real_scipy_svd(*args, **kwargs)
 
     monkeypatch.setattr(scipy.linalg, "svd", _spy_scipy_svd)
@@ -603,3 +603,76 @@ def test_fit_eigenpairs_gesvd_fallback_on_svd_nonconvergence(monkeypatch):
     assert any(issubclass(w.category, UserWarning) and f"rank {P - 2} < {P}" in str(w.message) for w in w_fb)
     max_diff_def = max(abs(fit_def_fb.params[nm] - fit_def_primary.params[nm]) for nm in def_model.param_names)
     assert max_diff_def < 1e-12
+
+    # (c) Noisy non-exact fit (band_rms > 1e-6) with nk_act >= n_R: exercises both R_acc and _fourier_basis_rank
+    n_R = len(m3._R)
+    assert len(kpts) >= n_R
+    e_noisy = np.sort(e_ref + rng.normal(0.0, 0.05, size=e_ref.shape), axis=1)
+
+    scipy_svd_calls.clear()
+    with warnings.catch_warnings(record=True) as w_noisy_primary:
+        warnings.simplefilter("always")
+        fit_noisy_primary = sr.fit_eigenpairs(m3, kpts, e_noisy, v_ref)
+    assert fit_noisy_primary.converged is True
+    assert fit_noisy_primary.rms_error > 1e-6
+    assert len(w_noisy_primary) == 0
+    assert len(scipy_svd_calls) == 0
+
+    np_svd_calls = 0
+    with monkeypatch.context() as mp, warnings.catch_warnings(record=True) as w_noisy_fb:
+        warnings.simplefilter("always")
+        mp.setattr(np.linalg, "svd", _fail_np_svd)
+        fit_noisy_fb = sr.fit_eigenpairs(m3, kpts, e_noisy, v_ref)
+
+    assert np_svd_calls == 2
+    assert len(scipy_svd_calls) == 2
+    assert scipy_svd_calls[0]["shape"] == (P, P)
+    assert scipy_svd_calls[0].get("compute_uv") is True
+    assert scipy_svd_calls[0].get("full_matrices") is False
+    assert scipy_svd_calls[0].get("lapack_driver") == "gesvd"
+    assert scipy_svd_calls[1]["shape"] == (len(kpts), n_R)
+    assert scipy_svd_calls[1].get("compute_uv") is False
+    assert scipy_svd_calls[1].get("full_matrices") is False
+    assert scipy_svd_calls[1].get("lapack_driver") == "gesvd"
+    assert fit_noisy_fb.converged is True
+    assert fit_noisy_fb.rms_error > 1e-6
+    assert len(w_noisy_fb) == 0
+    max_diff_noisy = max(abs(fit_noisy_fb.params[nm] - fit_noisy_primary.params[nm]) for nm in m3.param_names)
+    assert max_diff_noisy < 1e-12
+    assert abs(fit_noisy_fb.rms_error - fit_noisy_primary.rms_error) < 1e-12
+
+    # (d) Rectangular underdetermined (M_total < P): 1 k-point, 1 active band -> R_acc has shape (2*n, P) = (8, 14)
+    k_under = kpts[:1]
+    e_under = e_ref[:1]
+    v_under = v_ref[:1]
+    w_under = np.zeros((1, n), dtype=np.float64)
+    w_under[0, 0] = 1.0
+    m_under = 2 * n
+    assert m_under < P
+
+    scipy_svd_calls.clear()
+    with warnings.catch_warnings(record=True) as w_under_primary:
+        warnings.simplefilter("always")
+        fit_under_primary = sr.fit_eigenpairs(m3, k_under, e_under, v_under, weights=w_under)
+    assert fit_under_primary.converged is False
+    assert len(scipy_svd_calls) == 0
+    msgs_under_primary = [str(w.message) for w in w_under_primary if issubclass(w.category, UserWarning)]
+    assert any(f"< {P} parameters" in m for m in msgs_under_primary)
+
+    np_svd_calls = 0
+    with monkeypatch.context() as mp, warnings.catch_warnings(record=True) as w_under_fb:
+        warnings.simplefilter("always")
+        mp.setattr(np.linalg, "svd", _fail_np_svd)
+        fit_under_fb = sr.fit_eigenpairs(m3, k_under, e_under, v_under, weights=w_under)
+
+    assert np_svd_calls == 1
+    assert len(scipy_svd_calls) == 1
+    assert scipy_svd_calls[0]["shape"] == (m_under, P)
+    assert scipy_svd_calls[0].get("compute_uv") is True
+    assert scipy_svd_calls[0].get("full_matrices") is False
+    assert scipy_svd_calls[0].get("lapack_driver") == "gesvd"
+    assert fit_under_fb.converged is False
+    msgs_under_fb = [str(w.message) for w in w_under_fb if issubclass(w.category, UserWarning)]
+    assert msgs_under_fb == msgs_under_primary
+    max_diff_under = max(abs(fit_under_fb.params[nm] - fit_under_primary.params[nm]) for nm in m3.param_names)
+    assert max_diff_under < 1e-12
