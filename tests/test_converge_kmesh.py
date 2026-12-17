@@ -348,6 +348,68 @@ def test_multiscale_drude_and_2d_ahc_with_zero_crossing():
     assert conv_ctrl.rel_change["ahc"] < 1e-2
 
 
+def test_per_energy_scale_discrimination_20x_dynamic_range():
+    """A 3% error on a 20x-smaller energy slice must NOT be masked by global `scale_obs`."""
+    crystal, _ = _make_qwz_model(u=-1.0)
+    kshift = (0.5, 0.5, 0.0)
+    ef = np.array([-1.0, 0.0])
+
+    # |T(e_0)| = 20, |T(e_1)| = 1.0 (> 1e-2 * scale_obs = 0.2):
+    # - Step 0 -> Step 1: e_1 changes by 0.03 -> 0.03 / 1.03 ~= 2.91% > rtol=1%,
+    #   even though 0.03 / 20.0 = 0.15% < rtol=1%. Must reject Step 1!
+    # - Step 1 -> Step 2: e_1 changes by 0.005 -> 0.005 / 1.035 ~= 0.48% < rtol=1%. Must pass!
+    seq = [
+        np.array([20.0, 1.0]),
+        np.array([20.0, 1.03]),
+        np.array([20.0, 1.035]),
+    ]
+
+    def _make_eval():
+        idx = {"i": 0}
+
+        def _eval(nk):
+            vals = seq[min(idx["i"], len(seq) - 1)]
+            idx["i"] += 1
+            drude = np.zeros((2, 3, 3))
+            drude[:, 0, 0] = vals
+            drude[:, 1, 1] = vals
+            return _dummy_result({"drude": drude}, efermi=ef, nk=nk, kshift=kshift, two_d=True)
+
+        return _eval
+
+    # With budget for only 2 evaluations ((4,4,1) -> (8,8,1)), Step 1 must fail convergence
+    conv_two = sr.converge_kmesh(
+        _make_eval(),
+        crystal,
+        nk0=(4, 4, 1),
+        two_d=True,
+        kshift=kshift,
+        rtol=1e-2,
+        max_kpoints=64,
+    )
+    assert conv_two.converged is False
+    assert conv_two.reason == "max_kpoints"
+    assert len(conv_two.history) == 2
+    assert conv_two.rel_change["drude"] == pytest.approx(0.03 / 1.03, rel=1e-12)
+    assert conv_two.rel_change["drude"] > 1e-2
+
+    # With budget for 3 evaluations, Step 1 is rejected and Step 2 converges at (16, 16, 1)
+    conv_three = sr.converge_kmesh(
+        _make_eval(),
+        crystal,
+        nk0=(4, 4, 1),
+        two_d=True,
+        kshift=kshift,
+        rtol=1e-2,
+        max_kpoints=1000,
+    )
+    assert conv_three.converged is True
+    assert conv_three.reason == "converged"
+    assert len(conv_three.history) == 3
+    assert conv_three.history[-1].nk == (16, 16, 1)
+    assert conv_three.rel_change["drude"] == pytest.approx(0.005 / 1.035, rel=1e-12)
+
+
 def test_hexagonal_2d_convergence_and_invalid_kshift():
     """Hexagonal crystal picks in-plane multiples of 6, converges at kshift=0, and rejects kshift=0.5."""
     crystal = sr.prepare_crystal(VAC_MOS2_V10)
@@ -442,9 +504,84 @@ def test_symmetry_forbidden_observable_alongside_allowed_and_per_obs_atol():
     assert np.all(conv.result.values["ahc"] == 0.0)
 
 
+def test_atol_decides_convergence_scalar_and_per_observable():
+    """`atol` (scalar or per-observable) flips `diff_e > rtol * ref_e` from unconverged to converged."""
+    crystal_x, _ = make_ruo2_crystal_and_roig_params("x")
+    kshift = (0.5, 0.5, 0.5)
+
+    # Deterministic 2-step sequence ((4,4,4) -> (8,8,8)):
+    # diff_e = 0.5, ref_e = 10.5 -> rtol * ref_e = 0.105 < 0.5 (rel_change ~= 0.0476 > rtol=0.01).
+    def _make_eval(include_ahc: bool = False):
+        def _eval(nk):
+            val = 10.0 if nk == (4, 4, 4) else 10.5
+            drude = np.zeros((1, 3, 3))
+            drude[0, 0, 0] = val
+            drude[0, 1, 1] = val
+            out = {"drude": drude}
+            if include_ahc:
+                ahc = np.zeros((1, 3, 3))
+                ahc[0, 0, 2] = val
+                ahc[0, 2, 0] = -val
+                out["ahc"] = ahc
+            return _dummy_result(out, nk=nk, kshift=kshift)
+
+        return _eval
+
+    # 1) atol=0.0 fails to converge at max_kpoints=1000
+    conv_zero = sr.converge_kmesh(
+        _make_eval(), crystal_x, nk0=(4, 4, 4), kshift=kshift, rtol=1e-2, atol=0.0, max_kpoints=1000
+    )
+    assert conv_zero.converged is False
+    assert conv_zero.reason == "max_kpoints"
+    assert len(conv_zero.history) == 2
+    assert conv_zero.rel_change["drude"] == pytest.approx(0.5 / 10.5, rel=1e-12)
+
+    # 2) Scalar atol too small (0.1 + 0.105 = 0.205 < 0.5) still fails
+    conv_small = sr.converge_kmesh(
+        _make_eval(), crystal_x, nk0=(4, 4, 4), kshift=kshift, rtol=1e-2, atol=0.1, max_kpoints=1000
+    )
+    assert conv_small.converged is False
+    assert conv_small.reason == "max_kpoints"
+
+    # 3) Scalar atol strictly above diff_e (= 0.5) flips to converged=True
+    conv_scalar = sr.converge_kmesh(
+        _make_eval(), crystal_x, nk0=(4, 4, 4), kshift=kshift, rtol=1e-2, atol=0.6, max_kpoints=1000
+    )
+    assert conv_scalar.converged is True
+    assert conv_scalar.reason == "converged"
+    assert len(conv_scalar.history) == 2
+    assert conv_scalar.rel_change["drude"] == pytest.approx(0.5 / 10.5, rel=1e-12)
+
+    # 4) Per-observable dict atol flips only the named observable
+    conv_dict_only_drude = sr.converge_kmesh(
+        _make_eval(include_ahc=True),
+        crystal_x,
+        nk0=(4, 4, 4),
+        kshift=kshift,
+        rtol=1e-2,
+        atol={"drude": 0.6},
+        max_kpoints=1000,
+    )
+    assert conv_dict_only_drude.converged is False
+    assert conv_dict_only_drude.reason == "max_kpoints"
+
+    conv_dict_both = sr.converge_kmesh(
+        _make_eval(include_ahc=True),
+        crystal_x,
+        nk0=(4, 4, 4),
+        kshift=kshift,
+        rtol=1e-2,
+        atol={"drude": 0.6, "ahc": 0.6},
+        max_kpoints=1000,
+    )
+    assert conv_dict_both.converged is True
+    assert conv_dict_both.reason == "converged"
+    assert len(conv_dict_both.history) == 2
+
+
 def test_counterfactual_max_kpoints_broadening_and_hotspot():
     """Tight `max_kpoints`, unresolved broadening, and hotspot domination return `converged=False` with exact reason."""
-    crystal_x, _ = make_ruo2_crystal_and_roig_params("x")
+    crystal_x, roig_params = make_ruo2_crystal_and_roig_params("x")
     model = sr.build_model(crystal_x, {"Ru": ["dxy"]}, max_shell=3)
     kshift = (0.5, 0.5, 0.5)
 
@@ -509,31 +646,37 @@ def test_counterfactual_max_kpoints_broadening_and_hotspot():
     assert len(conv_broad.history) == 2
     assert conv_broad.result._diagnostics["broadening_underresolved"] is True
 
-    # 4) Real compute_responses attaches structured hotspot_dominated flag on unshifted coarse RuO2 mesh,
-    #    and diagnostic gate returns reason == "hotspot" when tolerances pass but hotspot flag stays active.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        res_hot = sr.compute_responses(
-            model, RUO2_3SHELL_JX_PARAMS, ("dos",), efermi=0.0, nk=(6, 6, 8), kshift=kshift, eta_ev=0.01
+    # 4) Real compute_responses on unshifted RuO2 `ahc` (8^3 -> 16^3): tolerances pass (rtol=5.0)
+    #    and broadening_underresolved=False (Fermi-sea observable), while real hotspot warning stays
+    #    active on 16^3 -> returns converged=False, reason == "hotspot".
+    model_roig = sr.build_model(crystal_x, {"Ru": ["dxy"]}, max_shell=9)
+    with warnings.catch_warnings(record=True) as caught_hot:
+        warnings.simplefilter("always")
+        conv_hot = sr.converge_kmesh(
+            lambda nk: sr.compute_responses(
+                model_roig,
+                roig_params,
+                ("ahc",),
+                efermi=0.0,
+                nk=nk,
+                kshift=(0.0, 0.0, 0.0),
+                temp_k=116.0,
+            ),
+            crystal_x,
+            nk0=(8, 8, 8),
+            kshift=(0.0, 0.0, 0.0),
+            rtol=5.0,
+            max_kpoints=5000,
         )
-    assert res_hot._diagnostics["hotspot_dominated"] is True
-
-    conv_hot = sr.converge_kmesh(
-        lambda nk: _dummy_result(
-            {"ahc": np.array([[[0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [-10.0, 0.0, 0.0]]])},
-            nk=nk,
-            kshift=kshift,
-            hotspot_dominated=True,
-        ),
-        crystal_x,
-        nk0=(4, 4, 4),
-        kshift=kshift,
-        rtol=1e-2,
-        max_kpoints=1000,
-    )
     assert conv_hot.converged is False
     assert conv_hot.reason == "hotspot"
     assert len(conv_hot.history) == 2
+    assert conv_hot.history[0].nk == (8, 8, 8)
+    assert conv_hot.history[1].nk == (16, 16, 16)
+    assert conv_hot.rel_change["ahc"] <= 5.0
+    assert conv_hot.result._diagnostics["broadening_underresolved"] is False
+    assert conv_hot.result._diagnostics["hotspot_dominated"] is True
+    assert any("hotspot" in str(w.message).lower() for w in caught_hot)
 
 
 def test_evaluate_validation_and_invalid_arguments():
@@ -584,6 +727,54 @@ def test_evaluate_validation_and_invalid_arguments():
 
     with pytest.raises(ValueError, match="inconsistent observables"):
         sr.converge_kmesh(_flip_obs, crystal_x, nk0=(4, 4, 4), max_kpoints=1000)
+
+    # Callback changes efermi values or length across steps
+    ef_val_seen = {"n": 0}
+
+    def _shift_efermi(nk):
+        ef_val_seen["n"] += 1
+        ef = (0.0,) if ef_val_seen["n"] == 1 else (0.1,)
+        return _dummy_result({"dos": np.ones((1,))}, efermi=ef, nk=nk)
+
+    with pytest.raises(ValueError, match="inconsistent efermi"):
+        sr.converge_kmesh(_shift_efermi, crystal_x, nk0=(4, 4, 4), max_kpoints=1000)
+
+    ef_len_seen = {"n": 0}
+
+    def _resize_efermi(nk):
+        ef_len_seen["n"] += 1
+        ef = (0.0,) if ef_len_seen["n"] == 1 else (0.0, 0.1)
+        return _dummy_result({"dos": np.ones((len(ef),))}, efermi=ef, nk=nk)
+
+    with pytest.raises(ValueError, match="inconsistent efermi"):
+        sr.converge_kmesh(_resize_efermi, crystal_x, nk0=(4, 4, 4), max_kpoints=1000)
+
+    # NaN / Inf outputs from evaluate must never declare converged=True
+    for bad_pair in (
+        (np.array([1.0]), np.array([np.nan])),
+        (np.array([np.nan]), np.array([np.nan])),
+        (np.array([1.0]), np.array([np.inf])),
+        (np.array([np.inf]), np.array([np.inf])),
+        (np.array([np.nan]), np.array([1.0])),
+    ):
+        step_seen = {"n": 0}
+
+        def _nonfinite_eval(nk, pair=bad_pair):
+            arr = pair[min(step_seen["n"], 1)]
+            step_seen["n"] += 1
+            return _dummy_result({"dos": arr}, nk=nk)
+
+        conv_nf = sr.converge_kmesh(
+            _nonfinite_eval,
+            crystal_x,
+            nk0=(4, 4, 4),
+            rtol=1e6,
+            atol=1e6,
+            max_kpoints=1000,
+        )
+        assert conv_nf.converged is False
+        assert conv_nf.reason == "max_kpoints"
+        assert math.isinf(conv_nf.rel_change["dos"])
 
     # Invalid scalar / mapping / structural arguments
     valid_eval = lambda nk: _dummy_result({"dos": np.ones((1,))}, nk=nk)
